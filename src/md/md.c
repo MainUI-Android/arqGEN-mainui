@@ -85,7 +85,10 @@ static void padRun(int n) {
 	if (port->device != MD_PAD_MOUSE) {
 		// (the pad's microseconds all at once: only its timer counts down)
 		struct Thread* t = &md.padThread[n];
-		u64 steps = (md.cpuThread.clock - t->clock) / t->scalar + 1;
+		// (Exact syncs after every instruction: a gap of a step or two counted, not divided)
+		u64 gap = md.cpuThread.clock - t->clock;
+		u64 s = t->scalar;
+		u64 steps = gap < 4 * s ? 1 + (gap >= s) + (gap >= 2 * s) + (gap >= 3 * s) : gap / s + 1;
 		if (port->timeout) {
 			if (steps >= port->timeout) {
 				port->timeout = 0;
@@ -1055,6 +1058,10 @@ u16 mdBusAccessRead(unsigned upper, unsigned lower, u32 address, u16 data) {
 	if (mdPico && address >= 0x800000 && address <= 0x9fffff) {
 		return picoRead(upper, lower, address, data);
 	}
+	if (mdPicoKeyboard && (address & 0xff0000) == 0x200000) {
+		u8 const byte = picoKeyboardRead();
+		return (u16) (byte << 8 | byte);
+	}
 	if (mdPico && address <= 0x3fffff && address >= md.cart.romSize * 2) {
 		return 0;  // (past a Pico cartridge's ROM, where its accessories would answer: nothing there)
 	}
@@ -1132,6 +1139,12 @@ void mdBusAccessWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 	if (mdPico && address >= 0x800000 && address <= 0x9fffff) {
 		picoWrite(upper, lower, address, data);
+		return;
+	}
+	if (mdPicoKeyboard && (address & 0xff0000) == 0x200000) {
+		if (lower) {
+			picoKeyboardWrite((u8) data);
+		}
 		return;
 	}
 	if (address <= 0x9fffff) {
@@ -1353,10 +1366,18 @@ static void makePages(void) {
 static void jit68Lost(void);
 static void jit68BankSwitched(void);
 
+// Exact: whether that was done with nothing made since (Exact makes no pages and compiles nothing, and a
+// change of mode comes here): a Mega CD's 68000 writes its program RAM all the time.
+static bool pagesGone;
+
 void mdPagesLost(void) {
-	memset(readPages, 0, sizeof(readPages));
 	pagesMade = false;
+	if (pagesGone && arq_genMode == MODE_EXACT) {
+		return;
+	}
+	memset(readPages, 0, sizeof(readPages));
 	jit68Lost();
+	pagesGone = arq_genMode == MODE_EXACT;
 }
 
 // The 32X's ROM bank switched: only its pages made again, and only the code from them gone.
@@ -1546,13 +1567,11 @@ static void idleWatch(u32 from) {
 
 // A point play may go on from twice (a state saved that may be loaded again, or loaded): what isn't saved
 // that runs depend on, put the same way at both: the idle loop watched, and the recompilers' links and
-// what decides them (jit68Replay, m32xJitReplay), so the code compiled before changes nothing.
+// what decides them (jit68Replay), so the code compiled before changes nothing.
 static void replayPoint(bool loaded) {
+	(void) loaded;
 	idle.watching = false;
 	jit68Replay();
-	if (md.mega32X) {
-		m32xJitReplay(loaded);
-	}
 }
 
 #if defined(__aarch64__) || defined(__x86_64__)
@@ -1763,8 +1782,7 @@ void mdPower(bool reset) {
 		md.threads[md.threadCount++] = NULL;
 	}
 	if (md.mega32X) {
-		md.threads[md.threadCount++] = &m32x.shm.thread;
-		md.threads[md.threadCount++] = &m32x.shs.thread;
+		md.threads[md.threadCount++] = &m32x.thread;
 		md.threads[md.threadCount++] = &m32x.pwm.thread;
 	}
 	if (md.megaCD) {
@@ -1778,6 +1796,9 @@ void mdPower(bool reset) {
 	if (mdPico) {
 		picoPower();
 		md.threads[md.threadCount++] = &pico.thread;
+	}
+	if (mdPicoKeyboard) {
+		picoKeyboardPower();
 	}
 	for (u32 n = 0; n < md.threadCount; ++n) {
 		if (md.threads[n]) {
@@ -2255,16 +2276,15 @@ size_t mdStateSize(void) {
 		size += sizeof(mcd);
 	}
 	if (md.mega32X) {
-		size += sizeof(m32x) + 2;
+		size += m32xStateSize();
 	}
 	if (mdPico) {
 		size += sizeof(pico);
 	}
+	if (mdPicoKeyboard) {
+		size += sizeof(picoKeyboard);
+	}
 	return size;
-}
-
-static u8 waitingIndex(const struct Thread* waiting) {
-	return !waiting ? 0 : waiting == &md.cpuThread ? 1 : waiting == &m32x.shm.thread ? 2 : 3;
 }
 
 bool mdSavesReplay = true;
@@ -2284,14 +2304,16 @@ void mdStateSave(u8* state) {
 		at += sizeof(mcd);
 	}
 	if (md.mega32X) {
-		memcpy(at, &m32x, sizeof(m32x));
-		at += sizeof(m32x);
-		*at++ = waitingIndex(m32x.shm.waiting);
-		*at++ = waitingIndex(m32x.shs.waiting);
+		m32xStateSave(at);
+		at += m32xStateSize();
 	}
 	if (mdPico) {
 		memcpy(at, &pico, sizeof(pico));
 		at += sizeof(pico);
+	}
+	if (mdPicoKeyboard) {
+		memcpy(at, &picoKeyboard, sizeof(picoKeyboard));
+		at += sizeof(picoKeyboard);
 	}
 	size_t size;
 	if (md.cart.m24c) {
@@ -2337,7 +2359,7 @@ bool mdStateLoad(const u8* state, size_t size) {
 	size_t const picture = (size_t) MD_SCREEN_WIDTH * md.rows * sizeof(u32);
 	u32 const pictures = heldAt <= heldCount ? waitingPictures(pending, heldCount, heldAt) : 0;
 	if (heldAt > heldCount || pictures > 64 ||
-	    size != sizeof(h) + sizeof(md) + (md.megaCD ? sizeof(mcd) : 0) + (md.mega32X ? sizeof(m32x) + 2 : 0) + (mdPico ? sizeof(pico) : 0) + h.ram + rows * MD_SCREEN_WIDTH * sizeof(u32) + pictures * picture
+	    size != sizeof(h) + sizeof(md) + (md.megaCD ? sizeof(mcd) : 0) + (md.mega32X ? m32xStateSize() : 0) + (mdPico ? sizeof(pico) : 0) + (mdPicoKeyboard ? sizeof(picoKeyboard) : 0) + h.ram + rows * MD_SCREEN_WIDTH * sizeof(u32) + pictures * picture
 	    || (rows && (u64) last * MD_SCREEN_WIDTH >= (u64) MD_SCREEN_WIDTH * md.rows)) {
 		return false;
 	}
@@ -2370,15 +2392,8 @@ bool mdStateLoad(const u8* state, size_t size) {
 		mcd.disc = disc, mcd.trace = trace, mcd.pcmSample = pcmSample, mcd.cddSample = cddSample;
 	}
 	if (md.mega32X) {
-		void (*trace)(int, u32, u32) = m32x.trace;
-		void (*pwmSample)(double, double) = m32x.pwmSample;
-		memcpy(&m32x, at, sizeof(m32x));
-		at += sizeof(m32x);
-		m32x.trace = trace, m32x.pwmSample = pwmSample;
-		m32x.shm.sh.link = &m32x.shs.sh, m32x.shs.sh.link = &m32x.shm.sh;
-		struct Thread* const threads[] = {NULL, &md.cpuThread, &m32x.shm.thread, &m32x.shs.thread};
-		m32x.shm.waiting = threads[*at++ & 3];
-		m32x.shs.waiting = threads[*at++ & 3];
+		m32xStateLoad(at);
+		at += m32xStateSize();
 	}
 	if (mdPico) {
 		u8 buttons = pico.buttons;
@@ -2386,6 +2401,10 @@ bool mdStateLoad(const u8* state, size_t size) {
 		memcpy(&pico, at, sizeof(pico));
 		at += sizeof(pico);
 		pico.buttons = buttons, pico.penX = x, pico.penY = y;  // (the player's hands stay where they are)
+	}
+	if (mdPicoKeyboard) {
+		memcpy(&picoKeyboard, at, sizeof(picoKeyboard));
+		at += sizeof(picoKeyboard);
 	}
 	if (md.cart.m24c) {
 		memcpy(md.cart.m24c, at, sizeof(struct M24c));
@@ -2440,10 +2459,14 @@ static u32 roundUp(u32 size) {
 }
 
 // Whether a game is a Pico one: 0 by its header, 1 always, 2 never.
-static int picoMode;
+static int picoMode, picoKeyboardMode;
 
 void mdSetPico(int mode) {
 	picoMode = mode;
+}
+
+void mdSetPicoKeyboard(int mode) {
+	picoKeyboardMode = mode;
 }
 
 bool mdLoad(const u8* rom, size_t size, const char* name, int region) {
@@ -2462,6 +2485,7 @@ bool mdLoad(const u8* rom, size_t size, const char* name, int region) {
 	// (The one game whose region the rearranged ROM would change isn't one of those rearranged.)
 	md.mega32X = loading32x;
 	mdPico = !md.mega32X && (picoMode == 1 || (!picoMode && picoIdentify(rom, size)));
+	mdPicoKeyboard = mdPico && (picoKeyboardMode == 1 || (!picoKeyboardMode && picoKeyboardIdentify(rom, size)));
 	md.region = (u8) (region >= 0 ? region : md.mega32X ? identifyRegion32x(rom, size) : identifyRegion(rom, size, name));
 	md.frequency = md.region == MD_PAL ? 4433618.75 * 12.0 : 315.0 / 88.0 * 1000000.0 * 15.0;
 	// With a 32X the 68000 lets the parts it doesn't talk to all the time catch up less often.
@@ -2632,7 +2656,7 @@ bool mdLoadCartMdPlus(const u8* rom, size_t size, const char* name, struct Compa
 
 void mdUnload(void) {
 	mdRenderStop();
-	mdPico = false;
+	mdPico = mdPicoKeyboard = false;
 	if (md.megasd.disc && !(md.megaCD && mcd.disc == md.megasd.disc)) {
 		compactDiscClose(md.megasd.disc);
 	}

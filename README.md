@@ -1,7 +1,7 @@
 # arqGEN
 
 An emulator for Sega's 8- and 16-bit consoles, built for ARM and x86 handhelds: SG-1000, Master
-System, Game Gear, Mega Drive (Genesis), Mega CD (Sega CD), 32X and Pico. It is a C port of
+System, Game Gear, Mega Drive (Genesis), Mega CD (Sega CD), 32X and Pico, and the System E arcade board. It is a C port of
 [ares](https://github.com/ares-emulator/ares)'s cores, which stay the reference: each part is
 checked against ares itself, frame by frame and sample by sample.
 
@@ -10,11 +10,12 @@ checked against ares itself, frame by frame and sample by sample.
 | System | State |
 |---|---|
 | Master System, Game Gear | Runs. Pictures and sound match ares on the games checked. The Graphic Board drawing tablet is plugged in by itself for the software that wants it, worked by touch, the mouse or the stick. Two Game Gears can play on the Gear-to-Gear cable in the one core (the Gear-to-Gear Cable option, or the Two Game Gears subsystem for a game each): player 2 uses the second pad, the screens are side by side, one above the other or one alone, and player 2's save is kept in the save folder's `arqGEN/Player 2`. |
-| SG-1000 | Runs. Pictures and sound match ares on the cartridge games checked. The Terebi Oekaki's tablet works the same way. |
+| System E | Runs the arcade board's sets from MAME-style zips (a clone's missing ROMs are taken from its parent's zip beside it): two Master System VDPs, the back one showing through the front one's clear pixels, two PSGs, the banked ROM. Coins on Select, the service and test switches on L3 and R3; the wheel and pedal on the left stick and R2 (or the D-pad and B), the dial on the mouse or the D-pad. The encrypted CPUs (the MC-8123, with the key from the set's zip, and the 315-5177) decrypt as MAME's do. |
+| SG-1000 | Runs. Pictures and sound match ares on the cartridge games checked. The Terebi Oekaki's tablet works the same way. The SC-3000's keyboard is the frontend's, and its tape deck (the SC-3000 Tape Deck option) plays a .wav or .bit beside the cartridge, or one given by the SC-3000 with a Tape subsystem, and records to a new .wav in the save folder's `arqGEN/Tapes`. An .sf7 disk starts the SF-7000, its 64 KiB of RAM and disk drive, with its IPL ROM as `sf7000.rom` in the system folder; the disk is saved as the game's save. An .omv file, or the SG-1000 Console option, runs a game on the Othello Multivision, its keypad on the frontend's 1-0 and A-H keys. |
 | Mega Drive | Runs: 68000, Z80, VDP, YM2612, PSG, three- and six-button pads, the mouse, the Activator, save RAM, serial EEPROMs, the J-Cart and Realtec boards and the SVP chip. The chip's own 2 KiB ROM isn't included or needed: it only starts the chip, which here starts in the state that ROM is seen to leave. (A copy is used if one is given.) Pictures and sound match ares on the games checked. |
-| Mega CD | Runs, from CHD images and cue sheets (a .zip of one is read where it lies), alone or with a cartridge that uses it (MSU-MD). Pictures and sound match ares on the discs checked. A data track stored as 2048-byte sectors gets its error detection and correction bytes back as the disc has them. MD+ cartridges play their tracks too. Backup RAM is kept per game or per BIOS region, and the RAM cartridge can be in the slot. |
-| Pico | Runs: the Mega Drive's 68000 and VDP with the tablet (its buttons, the pen on the drawing pad and on the storyware, the book's pages) and the speech chip. A game is taken for a Pico one by its header, or by the Sega Pico option. Checked against PicoDrive on every game of MAME's software list: they show the screens it shows, some a moment sooner or later, and a few it leaves black run here. |
-| 32X | Runs: both SH-2s with their cache, timers, DMA and serial link, the frame buffer and the PWM sound. Pictures and sound match ares on the games checked. A disc made for the Mega CD and the 32X together gets both (the Mega CD 32X option), with the 32X's boot ROMs in the system folder. |
+| Mega CD | Runs, from CHD images and cue sheets (a .zip of one is read where it lies), alone or with a cartridge that uses it (MSU-MD). Pictures and sound match ares on the discs checked. A data track stored as 2048-byte sectors gets its error detection and correction bytes back as the disc has them. MD+ cartridges play their tracks too. Backup RAM is kept per game or per BIOS region, and the RAM cartridge can be in the slot. The CD player shows CD+G graphics from the disc's subchannel: a .ccd's .sub, what a CHD or MDS recorded, or a .cdg beside the image. |
+| Pico | Runs: the Mega Drive's 68000 and VDP with the tablet (its buttons, the pen on the drawing pad and on the storyware, the book's pages) and the speech chip. A game is taken for a Pico one by its header, or by the Sega Pico option. Checked against PicoDrive on every game of MAME's software list: they show the screens it shows, some a moment sooner or later, and a few it leaves black run here. The Keyboard Pico is plugged in for the games made for it (or always, by its option), typed on the frontend's keyboard. |
+| 32X | Runs: both SH-2s with their cache, timers, DMA and serial link (Arqulators' SH-2, which arqSAT uses too: a port of Mednafen's, with its recompiler), the frame buffer and the PWM sound. A disc made for the Mega CD and the 32X together gets both (the Mega CD 32X option), with the 32X's boot ROMs in the system folder. |
 
 The libretro core (`arq_gen_libretro`) plays all of them, with save states (runahead and rewind
 included), cheats, soft patches, memory maps for achievements and disc changes. Its Mode option picks
@@ -43,12 +44,12 @@ filter) and `retrorun`, which runs any libretro core headless.
 ## Checking against ares
 
 `tools/ref/build.sh` builds the references from ares at the commit the port was made from:
-`aresrun` (whole games), and `z80ref`, `m68kref`, `sh2ref`, `ymref` and `opnref` (the Z80, the 68000,
-the SH-2, the YM2413 and the YM2612 alone).
+`aresrun` (whole games), and `z80ref`, `m68kref`, `ymref` and `opnref` (the Z80, the 68000, the
+YM2413 and the YM2612 alone).
 
 - `tools/gate.sh list [frames]` runs each game of a list in `aresrun` and `genrun` and compares
   every frame's picture and every sound chip's samples.
-- `z80fuzz seed count`, `m68kfuzz seed count`, `sh2fuzz seed count`, `ymfuzz seed count` and
+- `z80fuzz seed count`, `m68kfuzz seed count`, `ymfuzz seed count` and
   `opnfuzz seed count` print what the reference of the same name prints for the same arguments:
   the processors on random code and interrupts, the sound chips on random register writes.
 - When a game differs, `PCLOG=file` makes both runners write how many instructions the Mega Drive's
@@ -59,4 +60,5 @@ the SH-2, the YM2413 and the YM2612 alone).
 
 GPL-2.0-or-later (`LICENSE`). The cores are ported from ares, which is under the ISC licence
 (`LICENSES/ISC-ares.txt`). libchdr, in Arqulators' `deps/libchdr`, is BSD-3-Clause
-(`LICENSES/BSD-3-Clause-libchdr.txt`).
+(`LICENSES/BSD-3-Clause-libchdr.txt`). The decryption of System E's encrypted CPUs (`src/ms/segacrypt.c`) is
+ported from MAME and is BSD-3-Clause (`LICENSES/BSD-3-Clause-MAME.txt`).
