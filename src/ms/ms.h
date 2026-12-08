@@ -29,7 +29,10 @@ enum {
 	MS_DEVICE_NONE, MS_DEVICE_GAMEPAD, MS_DEVICE_LIGHT_PHASER, MS_DEVICE_PADDLE, MS_DEVICE_SPORTS_PAD,
 	MS_DEVICE_MD_CONTROL_PAD, MS_DEVICE_MD_FIGHTING_PAD, MS_DEVICE_MOUSE,
 	MS_DEVICE_MASTER_TAP,  // a homebrew adapter for four pads (not in ares)
+	MS_DEVICE_GRAPHIC_BOARD,  // Sega's drawing tablet (not in ares): the pen where gunX and gunY say, on it when gunOn
 };
+// The Graphic Board's pen pressed down (its two buttons are MS_1 and MS_2).
+enum { MS_PEN = MS_MIDDLE };
 enum { MS_SCREEN_WIDTH = 284, MS_SCREEN_HEIGHT_NTSC = 243, MS_SCREEN_HEIGHT_PAL = 288 };
 
 // A pad's or the Game Gear's D-pad: opposite directions held together give the one pressed last.
@@ -133,10 +136,20 @@ struct Ms {
 	struct {
 		u8 ioEnable, biosEnable, ramEnable, cardEnable, cartridgeEnable, expansionEnable, mdr, pullup, pulldown;
 	} bus;
-	// The Game Gear's serial port.
+	// The Game Gear's serial port. unknown is port $05's bits 3-5: an NMI as a byte comes in, and
+	// the serial transmitter and receiver on PC4 and PC5 in place of the parallel lines.
 	struct {
 		u8 parallelData, dataDirection, nmiEnable, transmitData, receiveData, transmitFull, receiveFull, framingError, unknown, baudRate;
 	} sio;
+	// On the Gear-to-Gear cable (not in ares): the time this console has run since the frame began
+	// (THREAD_SECOND a second, the same for both), when the byte it sends has gone out, and the bytes
+	// on their way to it, each due as its last bit arrives.
+	struct {
+		u64 time, sentAt;
+		u64 due[4];
+		u8 byte[4];
+		u8 coming;
+	} link;
 	struct {
 		u8* rom;
 		u32 mask;
@@ -197,17 +210,35 @@ struct Ms {
 	// The sound chips' samples as they are made: the PSG's (one value on a Master System, left and
 	// right on a Game Gear) at colorburst / 16 Hz, and the FM unit's at colorburst / 72 Hz.
 	void (*psgSample)(double left, double right);
+	void (*psgRepeat)(double left, double right, u32 count);  // (else psgSample count times)
 	void (*opllSample)(double sample);
 };
 
-extern struct Ms ms;
+// The consoles: player 1's, and player 2's Game Gear on the Gear-to-Gear cable (not in ares). ms is the
+// one running now, which is player 1's but while player 2's runs; everything here works on it.
+extern struct Ms msConsoles[2];
+extern struct Ms* msNow;
+#define ms (*msNow)
+
+// Whether the two Game Gears are on the cable: msLinkStart, once both games are loaded (msNow set to
+// each in turn for msLoad), puts player 2's half a frame on from player 1's, as the two consoles would
+// never be in step, and joins them; msLinkStop takes player 2's away and unloads it.
+extern bool msLinked;
+void msLinkStart(void);
+void msLinkStop(void);
+// Both consoles restarted, player 2's half a frame on again.
+void msLinkPower(void);
+// Player 1's frame, with player 2's console running alongside it: player 2's picture is its last
+// finished, as it is half a frame on.
+void msLinkRunFrame(void);
 
 // What mia knows of a game by its SHA-256: the regions it runs on (bits 1 << MS_NTSC_J ...), its
 // board, save RAM and controllers.
 struct MsGame {
 	u8 regions, board;
 	u32 ram;
-	bool paddle, sportsPad, ms;
+	bool paddle, sportsPad, msMode;  // msMode: run on a Game Gear in its Master System mode
+	bool graphicBoard;  // Sega's drawing software, for the Graphic Board
 };
 void msIdentify(const u8* rom, size_t size, bool gameGear, bool smsExtension, struct MsGame* game);
 // The region ares's frontend picks by default: NTSC-U when the game runs there, else the first of
@@ -225,7 +256,7 @@ void msPlug(int port, int device);
 // The Z80 at quarters (1 to 16) of its clock from now on, for the game running (see cpuClock).
 void msSetCpuClock(int quarters);
 // A save state of the game running now, taken between frames, and loaded into the same game with the same
-// devices in this build (false if it isn't one).
+// devices in this build (false if it isn't one). On the cable, both consoles'.
 size_t msStateSize(void);
 void msStateSave(u8* state);
 bool msStateLoad(const u8* state, size_t size);
@@ -233,6 +264,10 @@ bool msStateLoad(const u8* state, size_t size);
 u8* msSaveMemory(size_t* size);
 // A copy of the console's BIOS for games loaded from now on (NULL: none, the cartridge runs at once).
 void msSetBios(const u8* rom, size_t size);
+// Set by the frontend when it shows a Game Gear game's own screen and no more (160 by 144 of the 256 by
+// 192 the VDP makes): the VDP then draws only that, and the rest of the picture is left blank. Sprite
+// collisions are still found on whole lines.
+extern bool msScreenOnly;
 // Runs to the end of the frame: ms.picture is it.
 void msRunFrame(void);
 int msScreenHeight(void);
@@ -240,6 +275,10 @@ int msScreenHeight(void);
 // cart.c
 u8 msCartRead(u16 address, u8 data);
 void msCartWrite(u16 address, u8 data);
+// Where the CPU reads a 1 KB page from the cartridge (address its start), when it's plain memory: its
+// first byte; msPagePass when the cartridge leaves the bus alone there; NULL when a read needs msCartRead.
+const u8* msCartPage(u16 address);
+extern const u8 msPagePass[1];
 void msCartPower(void);
 // vdp.c
 void msVdpPower(void);

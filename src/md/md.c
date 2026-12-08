@@ -788,6 +788,28 @@ static u8 xe1apRead(struct MdPort* port, unsigned n) {
 	return data;
 }
 
+// Sega's Activator: while the game drives D0 (and TH) it talks in packets, else it is a three-button pad.
+// TH and D0 low start one, answered by its ID (4); each change of D0 after that gives the next nibble on
+// D2-D5 (the low beams 0-3, 4-7, then the high beams 0-3, 4-7), D1 following D0 as it is ready. TH high
+// ends it. (A game may write the heights the beams look at back to it in a packet: those go unheard.)
+static u8 activatorRead(struct MdPort* port, unsigned n) {
+	u8 out = port->dataLatch & port->control;
+	bool th = BIT(out, 6), d0 = BIT(out, 0);
+	if (th) {
+		port->th = 1;
+		return 0;
+	}
+	if (port->th) {
+		port->th = 0, port->index = 0, port->tr = d0;
+	} else if (d0 != port->tr) {
+		port->tr = d0;
+		port->index += port->index < 4;
+	}
+	u32 beams = md.pads[n] >> MD_ACTIVATOR_LOW;
+	u8 nibble = port->index ? (u8) (beams >> 4 * (port->index - 1) & 15) : 1;
+	return (u8) (nibble << 2 | d0 << 1);
+}
+
 static void portUpdate(unsigned n) {
 	struct MdPort* port = &md.ports[n];
 	u8 inputData = 0x7f, inputMask = 0x7f;
@@ -806,6 +828,9 @@ static void portUpdate(unsigned n) {
 	} else if (port->device == MD_PAD_XE1AP) {
 		inputData = port->status[0];
 		inputMask = 0x3f;
+	} else if (port->device == MD_PAD_ACTIVATOR && (port->control & 1)) {
+		inputData = activatorRead(port, n);
+		inputMask = 0x3e;
 	} else if (port->device == MD_PAD_JUSTIFIER) {
 		// with TH high, the 0x30 that says it is there; else the chosen gun's trigger and start, low when held
 		u32 held = md.pads[n + 4 * md.justifierGun];
@@ -848,7 +873,7 @@ static void portUpdate(unsigned n) {
 }
 
 static u8 portReadData(unsigned n) {
-	if (md.ports[n].device == MD_PAD_CONTROL || md.ports[n].device == MD_PAD_FIGHTING) {
+	if (md.ports[n].device == MD_PAD_CONTROL || md.ports[n].device == MD_PAD_FIGHTING || (md.ports[n].device == MD_PAD_ACTIVATOR && !(md.ports[n].control & 1))) {
 		padPoll(&md.ports[n], md.pads[n]);
 	} else if (md.ports[n].device == MD_PAD_4WAY_PLAY && !n) {
 		padPoll(&md.taps[md.wayLatch & 3], md.pads[md.wayLatch & 3]);
@@ -1395,16 +1420,17 @@ static inline u16 cpuRead(unsigned upper, unsigned lower, u32 address) {
 	return cpuReadSlow(upper, lower, address);
 }
 
-// Balanced and Fast: the 256-byte pages of RAM the recompiler has code from (m68kjit.inc).
-static u8 jit68RamCode[256];
-static void jit68RamWritten(u32 page);
+// Balanced and Fast: the 16-byte pieces of RAM the recompiler has code from (m68kjit.inc).
+enum { JIT68_PIECES = 0x10000 >> 4 };
+static u8 jit68RamCode[JIT68_PIECES];
+static void jit68RamWritten(u32 piece);
 
 static inline void cpuWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 	idleWrites++;
 	if ((address & 0xffffff) < 0xe00000) {
 		jit68Stop = 1;
-	} else if (jit68RamCode[address >> 8 & 0xff]) {
-		jit68RamWritten(address >> 8 & 0xff);
+	} else if (jit68RamCode[address >> 4 & (JIT68_PIECES - 1)]) {
+		jit68RamWritten(address >> 4 & (JIT68_PIECES - 1));
 	}
 	if ((address & 0xffffff) < 0xe00000 || md.cpu.refresh.ram + (int) owed >= 113 || md.bus.acquired) {
 		cpuPay();

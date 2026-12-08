@@ -15,7 +15,10 @@
 // The console: its Z80, memory, ports, controls and sound chips, and the order its parts run in
 // (ares/ms/system, cpu, psg, opll, controller).
 
-struct Ms ms;
+struct Ms msConsoles[2];
+struct Ms* msNow = &msConsoles[0];
+bool msLinked;
+bool msScreenOnly;
 
 static bool deviceGameGear(void) {
 	return ms.model == MS_GAME_GEAR;
@@ -25,44 +28,131 @@ static bool modeGameGear(void) {
 	return ms.model == MS_GAME_GEAR && !ms.gameGearMs;
 }
 
+// The Gear-to-Gear cable (not in ares). Its parallel lines cross: what one console writes on PC0-PC6
+// the other reads on PC2, PC3, PC0, PC1, PC5, PC4 and PC6. In serial mode PC4 sends and PC5 receives,
+// 8 bits with a start and a stop bit, at 4800, 2400, 1200 or 300 bits a second.
+
+static struct Ms* other(void) {
+	return msNow == &msConsoles[0] ? &msConsoles[1] : &msConsoles[0];
+}
+
+static u64 linkByteTime(u8 baudRate) {
+	static const u64 rates[4] = {4800, 2400, 1200, 300};
+	return THREAD_SECOND / rates[baudRate & 3] * 10;
+}
+
+// A line of the other console's port as this one reads it across the cable: high unless the other
+// drives it low (its serial transmitter keeps PC4 high between bytes).
+static unsigned linkLine(int n) {
+	static const u8 crossed[7] = {2, 3, 0, 1, 5, 4, 6};
+	const struct Ms* o = other();
+	int const from = crossed[n];
+	if (BIT(o->sio.dataDirection, from) || (from == 4 && BIT(o->sio.unknown, 1)) || o->model != MS_GAME_GEAR || o->gameGearMs) {
+		return 1;
+	}
+	return BIT(o->sio.parallelData, from);
+}
+
+// The bytes due by now come in: each to the receive register, when the receiver is on, with an NMI
+// if it's asked for.
+static NOINLINE void linkArrive(void) {
+	while (ms.link.coming && ms.link.due[0] <= ms.link.time) {
+		if (BIT(ms.sio.unknown, 2)) {
+			ms.sio.receiveData = ms.link.byte[0];
+			ms.sio.receiveFull = 1;
+			if (BIT(ms.sio.unknown, 0)) {
+				ms.state.nmiLine = 1;
+			}
+		}
+		--ms.link.coming;
+		memmove(ms.link.due, ms.link.due + 1, sizeof(ms.link.due[0]) * ms.link.coming);
+		memmove(ms.link.byte, ms.link.byte + 1, ms.link.coming);
+	}
+}
+
+// A byte written to send: on its way to the other console, there as its last bit is.
+static void linkSend(u8 data) {
+	u64 const start = ms.link.sentAt > ms.link.time ? ms.link.sentAt : ms.link.time;
+	ms.link.sentAt = start + linkByteTime(ms.sio.baudRate);
+	struct Ms* o = other();
+	if (o->link.coming < 4) {
+		o->link.due[o->link.coming] = ms.link.sentAt;
+		o->link.byte[o->link.coming] = data;
+		++o->link.coming;
+	}
+}
+
 // The sound chips, each a thread of ares's: a sample, then on by one of its clocks, until it is ahead
 // of the CPU.
 
-static void psgRun(void) {
-	do {
-		u8 channels[4];
-		sn76489Clock(&ms.psg.chip, channels);
-		const double* volume = ms.psg.volume;
-		if (!deviceGameGear()) {
-			double output = 0.0;
-			output += sn76489Level(&ms.psg.chip, volume, channels, 0);
-			output += sn76489Level(&ms.psg.chip, volume, channels, 1);
-			output += sn76489Level(&ms.psg.chip, volume, channels, 2);
-			output += sn76489Level(&ms.psg.chip, volume, channels, 3);
-			if (ms.psg.mute) {
-				output = 0.0;
-			}
-			if (ms.psgSample) {
-				ms.psgSample(output / 4.0, output / 4.0);
-			}
-		} else {
-			double left = 0.0, right = 0.0;
-			for (int n = 0; n < 4; ++n) {
-				if (BIT(ms.psg.enable, 4 + n)) {
-					left += sn76489Level(&ms.psg.chip, volume, channels, n);
-				}
-			}
-			for (int n = 0; n < 4; ++n) {
-				if (BIT(ms.psg.enable, n)) {
-					right += sn76489Level(&ms.psg.chip, volume, channels, n);
-				}
-			}
-			if (ms.psgSample) {
-				ms.psgSample(left / 4.0, right / 4.0);
-			}
+// A step's sample: the channels each side has (the Game Gear's), at a quarter each.
+static void psgMix(const u8 channels[4], double* left, double* right) {
+	const double* volume = ms.psg.volume;
+	if (!deviceGameGear()) {
+		double output = 0.0;
+		output += sn76489Level(&ms.psg.chip, volume, channels, 0);
+		output += sn76489Level(&ms.psg.chip, volume, channels, 1);
+		output += sn76489Level(&ms.psg.chip, volume, channels, 2);
+		output += sn76489Level(&ms.psg.chip, volume, channels, 3);
+		if (ms.psg.mute) {
+			output = 0.0;
 		}
-		ms.psgThread.clock += ms.psgThread.scalar;
-	} while (!(ms.cpuThread.clock < ms.psgThread.clock));
+		*left = *right = output / 4.0;
+		return;
+	}
+	double l = 0.0, r = 0.0;
+	for (int n = 0; n < 4; ++n) {
+		if (BIT(ms.psg.enable, 4 + n)) {
+			l += sn76489Level(&ms.psg.chip, volume, channels, n);
+		}
+	}
+	for (int n = 0; n < 4; ++n) {
+		if (BIT(ms.psg.enable, n)) {
+			r += sn76489Level(&ms.psg.chip, volume, channels, n);
+		}
+	}
+	*left = l / 4.0, *right = r / 4.0;
+}
+
+// The PSG's steps until one ends past the CPU (at least one). Nothing reads the chip, so it's caught up
+// only when written, and as the frame ends: steps in which no channel heard changes are taken at once.
+static void psgRun(void) {
+	u32 steps = (u32) ((ms.cpuThread.clock - ms.psgThread.clock) / ms.psgThread.scalar) + 1;
+	ms.psgThread.clock += ms.psgThread.scalar * steps;
+	double left, right;
+	while (steps) {
+		u8 channels[4];
+		u32 quiet = sn76489Quiet(&ms.psg.chip);
+		if (quiet && steps > 1) {
+			u32 run = steps - 1 < quiet ? steps - 1 : quiet;
+			for (int n = 0; n < 3; ++n) {
+				channels[n] = ms.psg.chip.tone[n].output ? ms.psg.chip.tone[n].volume : 15;
+			}
+			channels[3] = ms.psg.chip.noise.output ? ms.psg.chip.noise.volume : 15;
+			sn76489Skip(&ms.psg.chip, run);
+			psgMix(channels, &left, &right);
+			if (ms.psgRepeat) {
+				ms.psgRepeat(left, right, run);
+			} else if (ms.psgSample) {
+				for (u32 n = 0; n < run; ++n) {
+					ms.psgSample(left, right);
+				}
+			}
+			steps -= run;
+		}
+		sn76489Clock(&ms.psg.chip, channels);
+		psgMix(channels, &left, &right);
+		if (ms.psgSample) {
+			ms.psgSample(left, right);
+		}
+		steps--;
+	}
+}
+
+static inline void psgSync(void) {
+	if (ms.psgThread.clock < ms.cpuThread.clock) {
+		psgRun();
+	}
 }
 
 static void opllRun(void) {
@@ -85,6 +175,12 @@ static void deviceRun(int n);
 // The CPU's clock moved on, and every other part caught up, in the order ares's scheduler has them.
 static inline void cpuStep(u32 clocks) {
 	ms.cpuThread.clock += ms.cpuThread.scalar * clocks;
+	if (msLinked) {
+		ms.link.time += ms.cpuThread.scalar * clocks;
+		if (ms.link.coming && ms.link.due[0] <= ms.link.time) {
+			linkArrive();
+		}
+	}
 	for (int n = 0; n < 2; ++n) {
 		if (deviceTimed(ms.device[n].type) && ms.deviceThread[n].clock < ms.cpuThread.clock) {
 			deviceRun(n);
@@ -92,9 +188,6 @@ static inline void cpuStep(u32 clocks) {
 	}
 	if (ms.vdpThread.clock < ms.cpuThread.clock && ms.cpuThread.clock > ms.vdpHorizon) {
 		msVdpRun();
-	}
-	if (ms.psgThread.clock < ms.cpuThread.clock) {
-		psgRun();
 	}
 	if (ms.hasOpll && ms.opllThread.clock < ms.cpuThread.clock) {
 		opllRun();
@@ -198,6 +291,26 @@ static u8 deviceRead(int n) {
 	case MS_DEVICE_MOUSE:
 		data = ms.device[n].th ? ms.device[n].status[0] : ms.device[n].status[ms.device[n].index];
 		return (u8) (data | ms.device[n].tl << 4 | ms.device[n].tr << 5 | 1 << 6);
+	case MS_DEVICE_GRAPHIC_BOARD: {
+		// TL low: ready. While TR is high, 0 (how the software knows the board is there); after TR falls, the
+		// buttons (low when pressed: 1, 2 and the pen); then each edge of TH gives the next nibble, high first,
+		// of three bytes: the pen's state (from $fd up while it is over the board, which the software takes as
+		// there; less, not), its X and its Y.
+		u8 index = ms.device[n].index;
+		if (index == 0) {
+			data = 0;
+		} else if (index == 1) {
+			data = (u8) (~((held & MS_1 ? 1 : 0) | (held & MS_2 ? 2 : 0) | (held & MS_PEN ? 4 : 0)) & 15);
+		} else {
+			bool on = ms.gunOn[n];
+			// (the software puts the pen 2 dots right of X's reading and 36 lines above Y's)
+			i32 x = ms.gunX[n] - 2, y = ms.gunY[n] + 36;
+			x = x < 0 ? 0 : x > 255 ? 255 : x, y = y < 0 ? 0 : y > 255 ? 255 : y;
+			u8 value = index <= 3 ? (on ? 0xfe : 0) : index <= 5 ? (u8) x : index <= 7 ? (u8) y : 0xff;
+			data = index & 1 ? value & 15 : value >> 4;
+		}
+		return (u8) (data | 0 << 4 | 1 << 5 | ms.device[n].th << 6);
+	}
 	}
 	return 0x7f;
 }
@@ -223,6 +336,18 @@ static void deviceWrite(int n, u8 data) {
 		return;
 	case MS_DEVICE_MD_CONTROL_PAD:
 		ms.device[n].th = BIT(data, 3);
+		return;
+	case MS_DEVICE_GRAPHIC_BOARD:
+		// TR high starts it over; while it is low each edge of TH moves on a nibble
+		// (a line set as an input is pulled high)
+		if (BIT(data, 0) || BIT(data, 2)) {
+			ms.device[n].index = 0;
+		} else if (!ms.device[n].index) {
+			ms.device[n].index = 1;
+		} else if (ms.device[n].th != (BIT(data, 1) | BIT(data, 3)) && ms.device[n].index < 8) {
+			ms.device[n].index++;
+		}
+		ms.device[n].th = BIT(data, 1) | BIT(data, 3);
 		return;
 	case MS_DEVICE_MD_FIGHTING_PAD:
 		if (!ms.device[n].select && BIT(data, 3) && ++ms.device[n].counter == 5) {
@@ -338,7 +463,36 @@ static void biosWrite(u16 address, u8 data) {
 	}
 }
 
+// Each console's 1 KB pages the CPU reads as plain memory: the byte at the page's start, or NULL where a
+// read goes the long way (mapUpdate whenever what's mapped may change). Not in the struct, so states
+// stay as they are.
+static const u8* readPages[2][64];
+
+static void mapUpdate(void) {
+	bool const gg = deviceGameGear();
+	const u8** pages = readPages[msNow != msConsoles];
+	for (u32 p = 0; p < 64; ++p) {
+		u16 const address = (u16) (p << 10);
+		const u8* at = NULL;
+		bool const bios = ms.bus.biosEnable && (!gg || address < 0x400);
+		bool const cart = gg ? address >= 0x400 || !ms.bus.biosEnable : ms.bus.cartridgeEnable;
+		if (!bios) {
+			const u8* c = cart && ms.cart.rom ? msCartPage(address) : msPagePass;
+			if (c != msPagePass) {
+				at = c;
+			} else if (address >= 0xc000 && ms.bus.ramEnable) {
+				at = &ms.ram[address & 0x1fff];
+			}
+		}
+		pages[p] = at;
+	}
+}
+
 static u8 cpuRead(u16 address) {
+	const u8* page = readPages[msNow != msConsoles][address >> 10];
+	if (page) {
+		return ms.bus.mdr = page[address & 0x3ff];
+	}
 	u8 data = mdr();
 	if (address >= 0xc000 && ms.bus.ramEnable) {
 		data = ms.ram[address & 0x1fff];
@@ -384,11 +538,19 @@ static void cpuWrite(u16 address, u8 data) {
 			msCartWrite(address, data);
 		}
 	}
+	// (the banks: a Sega board's and the BIOS's at the top, the others' below the RAM)
+	if (address >= 0xfffc || (address < 0xc000 && ms.cart.board != MS_BOARD_SEGA)) {
+		mapUpdate();
+	}
 }
 
-// A line of the Game Gear's parallel port: high as an input, else what was written.
+// A line of the Game Gear's parallel port: as an input high, or on the cable what the other console
+// drives it to; else what was written.
 static unsigned sioLine(int n) {
-	return BIT(ms.sio.dataDirection, n) ? 1 : BIT(ms.sio.parallelData, n);
+	if (BIT(ms.sio.dataDirection, n)) {
+		return msLinked && modeGameGear() ? linkLine(n) : 1;
+	}
+	return BIT(ms.sio.parallelData, n);
 }
 
 // Note (ares's): the Japanese Mark III and Master System supposedly decode a0-a7 fully for I/O.
@@ -408,7 +570,13 @@ static u8 cpuIn(u16 address) {
 		data = ms.sio.transmitData;
 	} else if (port == 0x04 && gg) {
 		data = ms.sio.receiveData;
+		if (msLinked) {
+			ms.sio.receiveFull = 0;  // taken: the next byte can come in
+		}
 	} else if (port == 0x05 && gg) {
+		if (msLinked) {
+			ms.sio.transmitFull = ms.link.sentAt > ms.link.time;
+		}
 		data = (u8) (ms.sio.transmitFull | ms.sio.receiveFull << 1 | ms.sio.framingError << 2 | ms.sio.unknown << 3 | ms.sio.baudRate << 6);
 	} else if (port == 0x06 && lcd) {
 		data = mdr();
@@ -475,15 +643,22 @@ static void cpuOut(u16 address, u8 data) {
 			break;
 		case 0x03:
 			ms.sio.transmitData = data;
+			if (msLinked && modeGameGear() && BIT(ms.sio.unknown, 1)) {
+				linkSend(data);
+			}
 			break;
 		case 0x05:
-			ms.sio.transmitFull = 0;
-			ms.sio.receiveFull = 0;
+			// (on the cable, a byte going out or come in stays)
+			if (!msLinked) {
+				ms.sio.transmitFull = 0;
+				ms.sio.receiveFull = 0;
+			}
 			ms.sio.framingError = 0;
 			ms.sio.unknown = BITS(data, 3, 5);
 			ms.sio.baudRate = BITS(data, 6, 7);
 			break;
 		case 0x06:
+			psgSync();
 			ms.psg.enable = data;
 			if (soundWrite) {
 				soundWrite(SOUND_GG_STEREO, 0, data);
@@ -499,6 +674,7 @@ static void cpuOut(u16 address, u8 data) {
 		ms.bus.cardEnable = !BIT(data, 5);
 		ms.bus.cartridgeEnable = !BIT(data, 6);
 		ms.bus.expansionEnable = !BIT(data, 7);
+		mapUpdate();
 	} else if ((port & 0xc1) == 0x01 && !lcd) {
 		u8 thLevel1 = ms.port[0].thLevel, thLevel2 = ms.port[1].thLevel;
 		ms.port[0].trDirection = BIT(data, 0);
@@ -525,6 +701,7 @@ static void cpuOut(u16 address, u8 data) {
 		deviceWrite(0, (u8) (BITS(data, 0, 1) | BIT(data, 4) << 2 | BIT(data, 5) << 3));
 		deviceWrite(1, (u8) (BITS(data, 2, 3) | BIT(data, 6) << 2 | BIT(data, 7) << 3));
 	} else if ((port & 0xc0) == 0x40) {
+		psgSync();
 		sn76489Write(&ms.psg.chip, data);
 	} else if ((port & 0xc1) == 0x80) {
 		msVdpDataWrite(data);
@@ -539,6 +716,7 @@ static void cpuOut(u16 address, u8 data) {
 			data &= (u8) ~2;
 		}
 		static const u8 psgMute[4] = { 0, 1, 1, 0 }, opllMute[4] = { 1, 0, 1, 0 };
+		psgSync();
 		ms.psg.mute = psgMute[data & 3];
 		ms.opll.mute = opllMute[data & 3];
 	}
@@ -565,6 +743,7 @@ void msFrameEvent(void) {
 	memset(ms.canvas, 0, sizeof(u32) * MS_SCREEN_WIDTH * (size_t) msScreenHeight());
 	ms.drawnFirst = ~0u, ms.drawnLast = 0;
 	controlsPoll();
+	psgSync();
 	u64 minimum = (u64) -1;
 	for (unsigned n = 0; n < 6; ++n) {
 		if (ms.threads[n] && ms.threads[n]->clock - n < minimum) {
@@ -578,18 +757,97 @@ void msFrameEvent(void) {
 	}
 }
 
+static inline void instruction(void) {
+	if (ms.state.nmiLine) {
+		ms.state.nmiLine = 0;  // edge-sensitive
+		z80Nmi();
+	}
+	if (ms.state.irqLine) {
+		z80Irq(0xff);  // level-sensitive
+	}
+	z80Instruction();
+}
+
 void msRunFrame(void) {
 	ms.frame = false;
 	do {
-		if (ms.state.nmiLine) {
-			ms.state.nmiLine = 0;  // edge-sensitive
-			z80Nmi();
-		}
-		if (ms.state.irqLine) {
-			z80Irq(0xff);  // level-sensitive
-		}
-		z80Instruction();
+		instruction();
 	} while (!ms.frame);
+	psgSync();
+}
+
+// The console running now, until its time on the cable reaches until (or player 1's frame ends).
+static void runUntil(u64 until, bool toFrame) {
+	while (ms.link.time < until && !(toFrame && ms.frame)) {
+		instruction();
+	}
+}
+
+// The consoles take turns a bit's time at 4800 bits a second, a tenth of the least a byte takes to
+// cross: neither is ever as far ahead of the other as a byte it sends, which lands on time.
+void msLinkRunFrame(void) {
+	struct Ms* const one = &msConsoles[0];
+	struct Ms* const two = &msConsoles[1];
+	u64 const slice = THREAD_SECOND / 4800;
+	// (player 2's sound chips' writes aren't logged)
+	void (*logging)(int, u8, u8) = soundWrite;
+	one->frame = false;
+	while (!one->frame) {
+		msNow = one;
+		runUntil(one->link.time + slice, true);
+		msNow = two;
+		soundWrite = NULL;
+		runUntil(one->link.time, false);
+		soundWrite = logging;
+	}
+	msNow = two;
+	psgSync();
+	msNow = one;
+	psgSync();
+	// Each frame's times from its start, so they never run out.
+	u64 const base = one->link.time < two->link.time ? one->link.time : two->link.time;
+	for (int n = 0; n < 2; ++n) {
+		struct Ms* c = &msConsoles[n];
+		c->link.time -= base;
+		c->link.sentAt = c->link.sentAt > base ? c->link.sentAt - base : 0;
+		for (int k = 0; k < c->link.coming; ++k) {
+			c->link.due[k] = c->link.due[k] > base ? c->link.due[k] - base : 0;
+		}
+	}
+}
+
+// Player 2's console run half a frame on, its time then the same as player 1's.
+static void linkOffset(void) {
+	msNow = &msConsoles[1];
+	memset(&ms.link, 0, sizeof(ms.link));
+	double const frame = 228.0 * (ms.region == MS_PAL ? 313 : 262) / ms.colorburst;
+	runUntil((u64) ((double) THREAD_SECOND * (frame / 2)), false);
+	memset(&ms.link, 0, sizeof(ms.link));
+	msNow = &msConsoles[0];
+	memset(&ms.link, 0, sizeof(ms.link));
+}
+
+void msLinkStart(void) {
+	msLinked = true;
+	linkOffset();
+}
+
+void msLinkStop(void) {
+	if (msLinked) {
+		msLinked = false;
+		msNow = &msConsoles[1];
+		msUnload();
+		msNow = &msConsoles[0];
+	}
+	memset(&ms.link, 0, sizeof(ms.link));
+}
+
+void msLinkPower(void) {
+	msNow = &msConsoles[1];
+	msPower();
+	msNow = &msConsoles[0];
+	msPower();
+	linkOffset();
 }
 
 int msScreenHeight(void) {
@@ -664,6 +922,7 @@ void msPower(void) {
 	ms.vdpHorizon = 0;
 	ms.frame = false;
 	ms.drawnFirst = ~0u, ms.drawnLast = 0;
+	mapUpdate();
 }
 
 // mia.
@@ -672,7 +931,7 @@ struct KnownGame {
 	u8 hash[32];
 	u8 regions, board;
 	i32 ram;
-	u8 paddle, sportsPad, ms;
+	u8 paddle, sportsPad, msMode;
 };
 #include "games.inc"
 
@@ -703,11 +962,14 @@ void msIdentify(const u8* rom, size_t size, bool gameGear, bool smsExtension, st
 	size_t const count = gameGear ? sizeof(gameGearGames) / sizeof(*gameGearGames) : sizeof(masterSystemGames) / sizeof(*masterSystemGames);
 	if (gameGear) {
 		game->regions = 1 << MS_NTSC_J | 1 << MS_NTSC_U;
-		game->ms = smsExtension;
+		game->msMode = smsExtension;
 	} else {
 		// Games without "TMR SEGA" and a correct region code only run on Japanese systems.
 		game->regions = validHeader(rom, size) ? 1 << MS_NTSC_J | 1 << MS_NTSC_U | 1 << MS_PAL : 1 << MS_NTSC_J;
 	}
+	static const u8 graphicBoard[32] = {0x20, 0x8f, 0x39, 0xae, 0x99, 0xb6, 0x91, 0xe8, 0x77, 0x77, 0x66, 0x1e, 0xba, 0xfa, 0x85, 0x32,
+	                                    0x93, 0x94, 0x16, 0xda, 0x7b, 0x88, 0x93, 0xfd, 0x3e, 0x66, 0x38, 0xf3, 0x89, 0xb0, 0x72, 0x79};
+	game->graphicBoard = !gameGear && !memcmp(digest, graphicBoard, 32);
 	for (size_t n = 0; n < count; ++n) {
 		const struct KnownGame* known = &table[n];
 		if (memcmp(known->hash, digest, 32)) {
@@ -718,7 +980,7 @@ void msIdentify(const u8* rom, size_t size, bool gameGear, bool smsExtension, st
 		game->ram = known->ram >= 0 ? (u32) known->ram : game->ram;
 		game->paddle |= known->paddle;
 		game->sportsPad |= known->sportsPad;
-		game->ms |= known->ms;
+		game->msMode |= known->msMode;
 	}
 }
 
@@ -731,9 +993,11 @@ void msUnload(void) {
 	free(ms.cart.ram);
 	free(ms.bios.rom);
 	void (*psgSample)(double, double) = ms.psgSample;
+	void (*psgRepeat)(double, double, u32) = ms.psgRepeat;
 	void (*opllSample)(double) = ms.opllSample;
 	memset(&ms, 0, sizeof(ms));
-	ms.psgSample = psgSample, ms.opllSample = opllSample;
+	ms.psgSample = psgSample, ms.psgRepeat = psgRepeat, ms.opllSample = opllSample;
+	mapUpdate();
 }
 
 // A state: a header, the struct without its two pictures, the save RAM, and the rows of the picture being
@@ -748,14 +1012,14 @@ static u32 drawnRows(u32 first, u32 last) {
 	return first <= last ? last - first + 1 : 0;
 }
 
-size_t msStateSize(void) {
+static size_t stateSize(void) {
 	return sizeof(struct StateHeader) + sizeof(ms) - sizeof(ms.screens) + (ms.cart.ram ? ms.cart.ramSize : 0) +
 	       (size_t) drawnRows(ms.drawnFirst, ms.drawnLast) * MS_SCREEN_WIDTH * sizeof(u32);
 }
 
-void msStateSave(u8* state) {
+static void stateSave(u8* state) {
 	u32 rows = drawnRows(ms.drawnFirst, ms.drawnLast);
-	struct StateHeader h = {"armGEN", (u32) msStateSize(), ms.cart.ram ? ms.cart.ramSize : 0, rows,
+	struct StateHeader h = {"armGEN", (u32) stateSize(), ms.cart.ram ? ms.cart.ramSize : 0, rows,
 	                        ms.vdp.dac.output ? (u32) (ms.vdp.dac.output - ms.canvas) : ~0u};
 	size_t before = offsetof(struct Ms, screens), after = before + sizeof(ms.screens);
 	u8* at = state;
@@ -770,7 +1034,7 @@ void msStateSave(u8* state) {
 	memcpy(at, ms.canvas + (size_t) ms.drawnFirst * MS_SCREEN_WIDTH, (size_t) rows * MS_SCREEN_WIDTH * sizeof(u32));
 }
 
-bool msStateLoad(const u8* state, size_t size) {
+static bool stateLoad(const u8* state, size_t size) {
 	struct StateHeader h;
 	if (size < sizeof(h)) {
 		return false;
@@ -791,6 +1055,7 @@ bool msStateLoad(const u8* state, size_t size) {
 	struct Thread* threads[6];
 	memcpy(threads, ms.threads, sizeof(threads));
 	void (*psgSample)(double, double) = ms.psgSample;
+	void (*psgRepeat)(double, double, u32) = ms.psgRepeat;
 	void (*opllSample)(double) = ms.opllSample;
 	memcpy(&ms, at, before);
 	at += before;
@@ -799,7 +1064,7 @@ bool msStateLoad(const u8* state, size_t size) {
 	ms.canvas = canvas, ms.picture = picture, ms.cart.rom = rom, ms.cart.ram = ram, ms.bios.rom = bios;
 	memcpy(ms.threads, threads, sizeof(threads));
 	deviceThreads();  // for the devices in the state
-	ms.psgSample = psgSample, ms.opllSample = opllSample;
+	ms.psgSample = psgSample, ms.psgRepeat = psgRepeat, ms.opllSample = opllSample;
 	ms.vdp.dac.output = h.output == ~0u ? NULL : ms.canvas + h.output;
 	memcpy(ms.cart.ram, at, h.ram);
 	at += h.ram;
@@ -807,7 +1072,47 @@ bool msStateLoad(const u8* state, size_t size) {
 	if (h.rows) {
 		memcpy(ms.canvas + (size_t) ms.drawnFirst * MS_SCREEN_WIDTH, at, (size_t) h.rows * MS_SCREEN_WIDTH * sizeof(u32));
 	}
+	mapUpdate();
 	return true;
+}
+
+// On the cable, player 1's console's state and then player 2's.
+size_t msStateSize(void) {
+	size_t size = stateSize();
+	if (msLinked) {
+		msNow = &msConsoles[1];
+		size += stateSize();
+		msNow = &msConsoles[0];
+	}
+	return size;
+}
+
+void msStateSave(u8* state) {
+	size_t const first = stateSize();
+	stateSave(state);
+	if (msLinked) {
+		msNow = &msConsoles[1];
+		stateSave(state + first);
+		msNow = &msConsoles[0];
+	}
+}
+
+bool msStateLoad(const u8* state, size_t size) {
+	if (!msLinked) {
+		return stateLoad(state, size);
+	}
+	struct StateHeader h;
+	if (size < sizeof(h)) {
+		return false;
+	}
+	memcpy(&h, state, sizeof(h));
+	if (h.size >= size || !stateLoad(state, h.size)) {
+		return false;
+	}
+	msNow = &msConsoles[1];
+	bool const ok = stateLoad(state + h.size, size - h.size);
+	msNow = &msConsoles[0];
+	return ok;
 }
 
 static int deviceTypes[2] = {MS_DEVICE_GAMEPAD, MS_DEVICE_GAMEPAD};
@@ -849,8 +1154,11 @@ static void deviceThreads(void) {
 }
 
 void msSetCpuClock(int quarters) {
-	ms.cpuClock = (u8) (quarters < 1 ? 1 : quarters > 16 ? 16 : quarters);
-	threadCpuClock(&ms.cpuThread, ms.colorburst, ms.cpuClock);
+	for (int n = 0; n < (msLinked ? 2 : 1); ++n) {
+		struct Ms* c = &msConsoles[n];
+		c->cpuClock = (u8) (quarters < 1 ? 1 : quarters > 16 ? 16 : quarters);
+		threadCpuClock(&c->cpuThread, c->colorburst, c->cpuClock);
+	}
 }
 
 void msPlug(int port, int device) {
@@ -895,7 +1203,7 @@ bool msLoad(int model, int region, const u8* rom, size_t size, const struct MsGa
 	ms.model = (u8) model;
 	ms.region = (u8) region;
 	ms.colorburst = region == MS_PAL ? (283.75 * 15625.0 + 25.0) * 4.0 / 5.0 : 315.0 / 88.0 * 1000000.0;
-	ms.gameGearMs = model == MS_GAME_GEAR && game->ms;
+	ms.gameGearMs = model == MS_GAME_GEAR && game->msMode;
 	// The FM unit is in Japanese consoles (the Mark III's goes in its expansion port).
 	ms.hasOpll = model != MS_GAME_GEAR && region == MS_NTSC_J;
 	ms.vdp.revision = (model == MS_MARK_III || model == MS_MASTER_SYSTEM_I) && region == MS_NTSC_J ? 1 : 2;

@@ -23,6 +23,8 @@
 #define v md.vdp
 
 bool mdSparseDots;
+struct MdEnhance mdEnhance;
+bool mdSkipPicture;
 // Balanced and Fast: until when a fill or copy done at once still shows as under way, and when each of
 // the FIFO's four last writes (written at once) would have left it, oldest first. Not in a state.
 static u64 lineDmaBusy;
@@ -1101,8 +1103,12 @@ static void dacDot(u32 hpos, u32 color) {
 	}
 	u32 px = 5 << 9 | (color & 0x1ff);
 	u32* out = &md.canvas[v.dac.pixels + index];
-	if (mdRenderThreaded && arq_genMode == MODE_FAST && !md.mega32X) {
-		// (After the line it is on, which the thread draws.)
+	if (arq_genMode != MODE_EXACT && mdSkipPicture) {
+		return;
+	}
+	if (arq_genMode != MODE_EXACT && !md.mega32X) {
+		// (After the line it is on, which the thread draws; or here, as a line is, so that the picture's
+		// row made with the line is made again.)
 		struct MdLine* l = mdLineNext(true);
 		l->dot = 1, l->out = out, l->color = (u16) color, l->h40 = h40();
 		mdLineSubmit(l);
@@ -1569,6 +1575,10 @@ static void drawLayer(const struct MdLine* l, int which, u8* pixels, const u16* 
 	for (u32 k = 0; a && k < columns; ++k) {
 		window |= (((i32) k << 4 < l->windowHoffset) ^ l->windowHdirection) || (((i32) l->vcounter < l->windowVoffset) ^ l->windowVdirection);
 	}
+	if ((l->hidden & (a ? MD_HIDE_A : MD_HIDE_B)) && !window) {
+		memset(pixels, 0, (columns + 2) * 16);
+		return;
+	}
 	if (!l->vramMode && !window) {
 		u32 const fine = hscroll & 15;
 		for (i32 k = -1; k < (i32) columns; ++k) {
@@ -1583,6 +1593,14 @@ static void drawLayer(const struct MdLine* l, int which, u8* pixels, const u16* 
 			u32 mapAddress = (planeAddress + ((tileY * (1u + hmask) + (u32) tileX) & 0xfff)) & 0x7fff;
 			u32 rows[2], extra[2];
 			for (int n = 0; n < 2; ++n) {
+				if (n && l->tileVscroll && k >= 0 && k + 1 < (i32) columns) {
+					// (the second tile halfway to the next column's scroll, the short way round)
+					u32 next = lineVsram(vsram, (u32) (k + 1) << 1 | !a) & 0x3ff;
+					i32 apart = (i32) ((next - vscroll + 0x200) & 0x3ff) - 0x200;
+					ly = y + ((vscroll + (u32) (apart / 2)) & 0x3ff);
+					tileY = ly >> (3 + interlace) & vmask;
+					mapAddress = ((planeAddress + ((tileY * (1u + hmask) + (u32) tileX) & 0xfff)) - 1) & 0x7fff;
+				}
 				u16 data = vram[(mapAddress + (u32) n) & 0x7fff];
 				u32 mapped = (BITS(data, 0, 10) << (4 + interlace)) & 0x7fff;
 				u32 pixelY = ly & (7 + interlace * 8);
@@ -1625,6 +1643,14 @@ static void drawLayer(const struct MdLine* l, int which, u8* pixels, const u16* 
 		u32 tileY = ly >> (3 + interlace) & attrVmask;
 		u32 mapAddress = (attrAddress + ((tileY * (1u + attrHmask) + (u32) tileX) & 0xfff)) & 0x7fff;
 		for (int n = 0; n < 2; ++n) {
+			if (n && l->tileVscroll && k >= 0 && k + 1 < (i32) columns && !(a && windowed[1])) {
+				// (as above: the second tile halfway to the next column's scroll)
+				u32 next = lineVsram(vsram, (u32) (k + 1) << 1 | !a) & 0x3ff;
+				i32 apart = (i32) ((next - vscroll + 0x200) & 0x3ff) - 0x200;
+				ly = y + ((vscroll + (u32) (apart / 2)) & 0x3ff);
+				tileY = ly >> (3 + interlace) & attrVmask;
+				mapAddress = (attrAddress + ((tileY * (1u + attrHmask) + (u32) tileX + 1) & 0xfff)) & 0x7fff;
+			}
 			u16 data = lineVram(l, vram, mapAddress);
 			mapAddress = (mapAddress + 1) & 0x7fff;
 			u32 mapped = (BITS(data, 0, 10) << (4 + interlace)) & 0x7fff;
@@ -1643,6 +1669,10 @@ static void drawLayer(const struct MdLine* l, int which, u8* pixels, const u16* 
 		}
 		u32 const fine = attrHscroll & 15;
 		u8* out = &pixels[(k + 1) * 16];
+		if (l->hidden & (!a ? MD_HIDE_B : windowed[1] ? MD_HIDE_WINDOW : MD_HIDE_A)) {
+			memset(out, 0, 16);
+			continue;
+		}
 		if (!(windowed[0] && !windowed[1] && (hscroll & 15))) {
 			u64 c = fine ? colors.lo >> fine * 4 | colors.hi << (64 - fine * 4) : colors.lo;
 			u64 e = fine ? extras.lo >> fine * 4 | extras.hi << (64 - fine * 4) : extras.lo;
@@ -1850,30 +1880,32 @@ static void drawLine(const struct MdLine* l, const u16* vram, const u16* vsram, 
 	u8 a[352], b[352];
 	drawLayer(l, 0, a, vram, vsram);
 	drawLayer(l, 1, b, vram, vsram);
+	static const u8 noSprites[320];
+	const u8* sprites = l->hidden & MD_HIDE_SPRITES ? noSprites : l->sprites;
 	struct CramLookup t;
 	cramLookup(&t, cram);
 	u32* out = l->out;
 	if (l->compact) {
 		if (!l->shadowHighlight) {
 			for (u32 x = 0; x < pixels; x += 16) {
-				composeColumn(&out[x], &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, &t, l->wide, true);
+				composeColumn(&out[x], &a[16 + x], &b[16 + x], &sprites[x], l->background, cram, &t, l->wide, true);
 			}
 		} else {
 			for (u32 x = 0; x < pixels; x += 16) {
-				composeShadow(&out[x], &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, &t);
+				composeShadow(&out[x], &a[16 + x], &b[16 + x], &sprites[x], l->background, cram, &t);
 			}
 		}
 		return;
 	}
 	if (!l->shadowHighlight) {
 		for (u32 x = 0; x < pixels; x += 16, out += 16 * dots) {
-			composeColumn(out, &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, &t, l->wide, false);
+			composeColumn(out, &a[16 + x], &b[16 + x], &sprites[x], l->background, cram, &t, l->wide, false);
 		}
 		return;
 	}
 	for (u32 x = 0; x < pixels; x += 16) {
 		u32 colors[16];
-		composeShadow(colors, &a[16 + x], &b[16 + x], &l->sprites[x], l->background, cram, &t);
+		composeShadow(colors, &a[16 + x], &b[16 + x], &sprites[x], l->background, cram, &t);
 		for (u32 n = 0; n < 16; ++n, out += dots) {
 			for (u32 d = 0; d < dots; ++d) {
 				out[d] = colors[n];
@@ -1915,7 +1947,7 @@ static void fastSprites(bool wide) {
 	if (interlace) {
 		y = y << 1 | v.state.field;
 	}
-	u32 const lineLimit = wide ? 20 : 16, frameLimit = wide ? 80 : 64;
+	u32 const frameLimit = wide ? 80 : 64, lineLimit = mdEnhance.allSprites ? frameLimit : wide ? 20 : 16;
 	if (spriteOrderStale || spriteOrderInterlace != interlace || spriteOrderLimit != frameLimit) {
 		u32 n = 0, link = 0;
 		for (u32 examined = 0; examined < frameLimit; ++examined) {
@@ -1931,7 +1963,7 @@ static void fastSprites(bool wide) {
 		spriteOrderCount = n, spriteOrderInterlace = interlace, spriteOrderLimit = frameLimit;
 		spriteOrderStale = false;
 	}
-	u8 visible[20];
+	u8 visible[80];
 	u32 count = 0;
 	for (u32 n = 0; n < spriteOrderCount && count < lineLimit; ++n) {
 		if (y >= spriteOrder[n].y && y < spriteOrder[n].y + spriteOrder[n].height) {
@@ -1944,13 +1976,16 @@ static void fastSprites(bool wide) {
 	}
 	u32 index = 0, slice = 0;
 	bool masked = false;
-	for (u32 call = 0; call < (wide ? 40u : 32u); ++call) {
+	// (the 8-pixel slices a line has time for, or with every sprite drawn as many as there are)
+	for (u32 call = 0; call < (wide ? 40u : 32u) || (mdEnhance.allSprites && index < count); ++call) {
 		if (index >= count) {
 			v.sprite.maskCheck = 0;
 			continue;
 		}
 		u32 id = visible[index];
 		u32 width = v.sprite.cache[id].width, height = (1u + v.sprite.cache[id].height) << (3 + interlace);
+		// (one past the console's limits is drawn, but meets no other in the collision flag the game reads)
+		bool beyond = index >= (wide ? 20u : 16u) || call >= (wide ? 40u : 32u);
 		u16 d2 = vramRead(baseAddress + id * 4 + 2), d3 = vramRead(baseAddress + id * 4 + 3);
 		u32 objectX = d3 & 0x1ff;
 		if (!masked) {
@@ -1988,7 +2023,7 @@ static void fastSprites(bool wide) {
 					u64 old;
 					memcpy(&old, at, sizeof(old));
 					u64 oldSolid = ((old & low) + low) & high, newSolid = (colors + low) & high;
-					if (oldSolid & newSolid) {
+					if ((oldSolid & newSolid) && !beyond) {
 						v.sprite.collision = 1;
 					}
 					u64 keep = (oldSolid >> 4) * 0xff;
@@ -2002,7 +2037,7 @@ static void fastSprites(bool wide) {
 						u32 color = data >> 28;
 						data <<= 4;
 						if (v.sprite.pixels[at] & 0xf) {
-							if (color) {
+							if (color && !beyond) {
 								v.sprite.collision = 1;
 							}
 						} else {
@@ -2033,7 +2068,14 @@ static void fastLine(bool wide) {
 	if (v.dac.pixels < 0) {
 		return;
 	}
-	struct MdLine* l = mdLineNext(arq_genMode == MODE_FAST);  // (Balanced: drawn here)
+	if (mdSkipPicture) {
+		if (displayEnable() && !v.top) {
+			fastSprites(wide);
+		}
+		v.dac.active += (wide ? 320 : 256) * (wide ? 4 : 5);
+		return;
+	}
+	struct MdLine* l = mdLineNext(true);  // (drawn on the drawing thread, or here without one)
 	l->compact = lineCompact(wide);
 	// (the 32X's line over it, as its frame buffer is now: on a 256-wide line a little to the right)
 	l->m32x = md.mega32X && m32xLineDecode(l->m32xLine, vcounter(), &l->m32xFlip);
@@ -2054,6 +2096,7 @@ static void fastLine(bool wide) {
 	l->windowNametable = v.window.nametableAddress;
 	l->windowHoffset = v.window.latch.hoffset, l->windowVoffset = v.window.latch.voffset;
 	l->windowHdirection = v.window.latch.hdirection, l->windowVdirection = v.window.latch.vdirection;
+	l->tileVscroll = mdEnhance.tileVscroll && l->vscrollMode, l->hidden = mdEnhance.hidden;
 	if (l->den && !l->top) {
 		fastSprites(wide);
 		memcpy(l->sprites, v.sprite.pixels, sizeof(l->sprites));
@@ -2454,12 +2497,12 @@ static void lineRun(void) {
 			v.top = vcounter() == v.state.topline;
 			if (!lineCompact(wide)) {
 				fillBorder(13, 0x00b, 0x00d);
+				fillBorder(14, 0x118, 0x15a);  // (first: the row is made as the line is drawn)
 				fastLine(wide);  // (with the 32X's line)
-				fillBorder(14, 0x118, 0x15a);
 			} else if (v.dac.pixels >= 0) {
 				u32* row = md.canvas + (size_t) (v.dac.pixels / MD_SCREEN_WIDTH) * MD_SCREEN_WIDTH;
+				row[MD_SCREEN_WIDTH - 1] = MD_COMPACT + (wide ? 320 : 256);  // (first: the row is made as the line is drawn)
 				fastLine(wide);
-				row[MD_SCREEN_WIDTH - 1] = MD_COMPACT + (wide ? 320 : 256);
 			}
 			linePoll();
 			v.pc = 1;
@@ -2867,56 +2910,6 @@ void mdVdpWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 
 // The PSG.
 
-// The steps before the next in which a counter of a channel that can be heard runs out: nothing the
-// chip gives changes in them. (A silent channel's are moved on as they would go: psgSilentRun.)
-static u32 psgQuiet(const struct Sn76489* chip, bool override) {
-	if (override) {
-		return 0;
-	}
-	u32 quiet = ~0u;
-	if (chip->noise.volume != 15) {
-		quiet = chip->noise.counter ? chip->noise.counter - 1u : 0u;
-	}
-	for (int n = 0; n < 3; ++n) {
-		if (chip->tone[n].volume != 15) {
-			u32 left = chip->tone[n].counter ? chip->tone[n].counter - 1u : 0u;
-			quiet = left < quiet ? left : quiet;
-		}
-	}
-	return quiet;
-}
-
-// A counter run steps on, as sn76489Clock would take it: how many times it runs out (and reloads).
-static u32 psgCount(u16* counter, u16 reload, u32 run) {
-	u32 first = *counter ? *counter : 1;  // (at 0 it runs out at once)
-	if (run < first) {
-		*counter = (u16) (*counter - run);
-		return 0;
-	}
-	run -= first;
-	u32 period = reload ? reload : 1;
-	u32 more = run / period;
-	*counter = reload ? (u16) (reload - run % period) : 0;
-	return 1 + more;
-}
-
-static void psgSilentRun(struct Sn76489* chip, u32 run) {
-	for (int n = 0; n < 3; ++n) {
-		struct Sn76489Tone* t = &chip->tone[n];
-		u32 outs = psgCount(&t->counter, t->pitch, run);
-		t->output ^= outs & 1;
-	}
-	struct Sn76489Noise* noise = &chip->noise;
-	static const u16 rates[3] = { 0x10, 0x20, 0x40 };
-	u32 outs = psgCount(&noise->counter, noise->rate < 3 ? rates[noise->rate] : noise->pitch, run);
-	for (u32 n = 0; n < outs; ++n) {
-		if (noise->flip ^= 1) {
-			noise->output = BIT(noise->lfsr, 0);
-			noise->lfsr = (u16) ((BIT(noise->lfsr, 0) ^ (BIT(noise->lfsr, 3) & noise->enable)) << 15 | noise->lfsr >> 1);
-		}
-	}
-}
-
 void (*mdPsgRepeat)(double sample, u32 count);
 
 // Steps of a PSG (v.psg.chip, or the sound thread's copy), each one's sample given: those in which nothing
@@ -2924,7 +2917,7 @@ void (*mdPsgRepeat)(double sample, u32 count);
 void mdPsgSteps(struct Sn76489* chip, u32 steps, bool override) {
 	while (steps) {
 		u8 channels[4];
-		u32 quiet = psgQuiet(chip, override);
+		u32 quiet = override ? 0 : sn76489Quiet(chip);
 		if (quiet && steps > 1) {
 			// As many of them as come before the last, each the same sample, at once.
 			u32 run = steps - 1 < quiet ? steps - 1 : quiet;
@@ -2932,7 +2925,7 @@ void mdPsgSteps(struct Sn76489* chip, u32 steps, bool override) {
 				channels[n] = chip->tone[n].output ? chip->tone[n].volume : 15;
 			}
 			channels[3] = chip->noise.output ? chip->noise.volume : 15;
-			psgSilentRun(chip, run);
+			sn76489Skip(chip, run);
 			double output = 0.0;
 			for (int n = 0; n < 4; ++n) {
 				output += sn76489Level(chip, v.psg.volume, channels, n);
