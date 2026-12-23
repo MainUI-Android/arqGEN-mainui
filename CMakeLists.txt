@@ -26,7 +26,7 @@ set(ARQULATORS_TOOLS ON)
 add_subdirectory(arqulators)
 
 # The emulator: the chips the consoles share, then each console.
-add_library(arq_gen STATIC src/memory.c src/sound.c src/sn76489.c src/m24c.c src/ym2612.c src/ms/ms.c src/ms/vdp.c src/ms/cart.c src/ms/systeme.c src/ms/segacrypt.c src/md/md.c src/md/vdp.c src/md/vdpthread.c src/md/hd.c src/md/apu.c src/md/apufast.c src/md/svp.c src/md/megasd.c src/md/mcd.c src/md/mcdcpu.c src/md/m32x.c src/md/pico.c src/compactdisc.c src/sg/sg.c src/sg/sf7000.c src/sg/vdp.c)
+add_library(arq_gen STATIC src/memory.c src/sound.c src/sn76489.c src/m24c.c src/ym2612.c src/ms/ms.c src/ms/vdp.c src/ms/cart.c src/ms/systeme.c src/ms/segacrypt.c src/md/md.c src/md/vdp.c src/md/vdpthread.c src/md/hd.c src/md/apu.c src/md/apufast.c src/md/svp.c src/md/megasd.c src/md/mcd.c src/md/mcdcpu.c src/md/m32x.c src/md/pico.c src/compactdisc.c src/sg/sg.c src/sg/coleco.c src/sg/sf7000.c src/sg/vdp.c)
 target_include_directories(arq_gen PUBLIC src)
 # The recompilers' code generators, the 68000 (cpu/m68k: the Mega Drive's and the Mega CD's), the YM2413
 # (snd/opll: the Master System's FM unit), and the disc reader (CHDs, cue sheets with their audio files,
@@ -46,6 +46,8 @@ target_link_libraries(genrun arq_gen)
 # Save states checked as they load: crafted ones refused or put right (run under the sanitizers).
 add_executable(statefuzz tests/statefuzz.c)
 target_link_libraries(statefuzz arq_gen)
+add_executable(colecotest tests/colecotest.c)
+target_link_libraries(colecotest arq_gen)
 
 # Each chip alone on random input, to compare with ares's own (tools/ref). The 68000 and its test are
 # Arqulators', and the YM2413 and its tests are in Arqulators alone.

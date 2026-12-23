@@ -36,7 +36,9 @@
 #include "a64emit.h"
 #endif
 
-enum { JIT68_MAX = 48, JIT68_TABLE_BITS = 16, JIT68_CODE = 8 << 20, JIT68_LINKS = 1 << 15 };
+// JIT68_ROUND: how much is compiled before every block goes (jit68Entered), in instructions, a block's entry
+// and exit counted as JIT68_AROUND of them. JIT68_CODE holds two such rounds of either machine's code.
+enum { JIT68_MAX = 48, JIT68_TABLE_BITS = 16, JIT68_CODE = 24 << 20, JIT68_LINKS = 1 << 15, JIT68_ROUND = 1 << 16, JIT68_AROUND = 4 };
 
 struct Jit68Block {
 	u32 address;
@@ -52,6 +54,7 @@ struct Jit68Block {
 	// it is current whenever that bank is switched in again).
 	bool banked;
 	u32 bank;
+	bool rv;  // from the cartridge: the 32X's RV then, which changes where the 68000 sees it
 	u32 entered;  // jit68Replays when the run loop last entered it (a link is made only to one entered since)
 };
 
@@ -71,6 +74,7 @@ static u32 jit68Rom = 1;
 static u32 jit68PieceWrites[JIT68_PIECES];
 static a64ins* jit68LinkSite;  // an exit not linked yet, taken: the run loop links it to jit68LinkTo
 static u32 jit68Replays = 1;  // replay points since power on (jit68Replay)
+static u32 jit68Spent;        // this round's instructions so far
 static u32 jit68LinkTo;
 bool m68kJitOn = true;
 
@@ -156,10 +160,17 @@ static void jit68BankSwitched(void) {
 	jit68Unlink(1 << JIT68_TO_BANK, jit68Any, 0);
 }
 
+// The 32X's RV switched (a game sets it around each DMA from the cartridge, some many times a frame, from
+// code in RAM): the same for all the cartridge's code, which waits for its RV; the RAM's stays.
+static void jit68RvSwitched(void) {
+	jit68Stop = 1;
+	jit68Unlink(1 << JIT68_TO_ROM | 1 << JIT68_TO_BANK, jit68Any, 0);
+}
+
 // Whether a block is still the code where it was compiled from.
 static bool jit68Current(const struct Jit68Block* b) {
 	if (!b->ram) {
-		return b->generation == jit68Rom && (!b->banked || b->bank == m32x.io.romBank);
+		return b->generation == jit68Rom && b->rv == m32x.dreq.vram && (!b->banked || b->bank == m32x.io.romBank);
 	}
 	u32 sum = 0;
 	for (u32 piece = b->firstPiece; piece <= b->lastPiece; piece++) {
@@ -1097,9 +1108,10 @@ static bool jit68Knows(u16 opcode) {
 	return true;
 }
 
-// The code memory full: every block and link goes.
+// Every block and link goes.
 static void jit68Flush(void) {
 	jit68Next = jit68Code;
+	jit68Spent = 0;
 	jit68Lost();
 	memset(jit68LinkCount, 0, sizeof(jit68LinkCount));
 	memset(jit68Table, 0, sizeof(jit68Table));
@@ -1120,6 +1132,31 @@ static void jit68Replay(void) {
 			jit68PieceWrites[piece]++;
 		}
 	}
+	jit68Spent = 0;
+	if (jit68Code && jit68End - jit68Next < (jit68End - jit68Code) / 2) {
+		jit68Flush();  // (room for a whole round: here it changes nothing, the links being gone)
+	}
+}
+
+// The run loop at a block, compiled if it isn't yet or its code changed. After JIT68_ROUND instructions'
+// worth of blocks entered for the first time since the last flush or replay point, everything compiled
+// goes, to make room. That takes the links, and so moves where runs end and what the sound is made up to:
+// so it goes by the game's instructions, not by the bytes they became, which differ between ARM and x86,
+// nor by what was compiled before a replay point.
+static void jit68Compile(struct Jit68Block* b, u32 start);
+static void jit68Entered(struct Jit68Block* b, u32 from) {
+	bool stale = b->address != from || !jit68Current(b);
+	if (stale || b->entered != jit68Replays) {
+		if (jit68Spent >= JIT68_ROUND) {
+			jit68Flush();
+			stale = true;
+		}
+		if (stale) {
+			jit68Compile(b, from);
+		}
+		jit68Spent += b->count + JIT68_AROUND;
+	}
+	b->entered = jit68Replays;
 }
 
 static void jit68Compile(struct Jit68Block* b, u32 start) {
@@ -1128,6 +1165,7 @@ static void jit68Compile(struct Jit68Block* b, u32 start) {
 	}
 	b->address = start;
 	b->generation = jit68Rom;
+	b->rv = m32x.dreq.vram;
 	b->code = NULL;
 	b->count = 0;
 	b->ram = false;
@@ -1142,9 +1180,10 @@ static void jit68Compile(struct Jit68Block* b, u32 start) {
 		jit68End = jit68Code + JIT68_CODE / sizeof(a64ins);
 	}
 	if (jit68End - jit68Next < (ptrdiff_t) (32 << 10)) {
-		jit68Flush();
+		jit68Flush();  // (a round too big for the memory: not known to happen)
 		b->address = start;
 		b->generation = jit68Rom;
+		b->rv = m32x.dreq.vram;
 	}
 	struct Jit68Ctx x = { .e = { .p = jit68Next, .end = jit68End }, .pc = start, .start = start };
 	u16 first = jit68Word(&x);
@@ -1239,6 +1278,9 @@ static void jit68Replay(void) {
 }
 
 static void jit68BankSwitched(void) {
+}
+
+static void jit68RvSwitched(void) {
 }
 
 #endif

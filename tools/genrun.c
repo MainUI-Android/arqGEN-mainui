@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static uint64_t audioHash = 14695981039346656037ull;
 static FILE* psgOut;
@@ -523,6 +524,7 @@ static int megaDrive(const char* path, uint64_t count, bool cd, bool m32) {
 		return 1;
 	}
 	printf("board=%s region=%s\n", md.cart.board == MD_BOARD_REALTEC ? "REALTEC" : "", regionNames[md.region]);
+	FILE* timeLog = getenv("TIMELOG") ? fopen(getenv("TIMELOG"), "w") : NULL;  // each frame's microseconds
 	FILE* frameLog = getenv("FRAMELOG") ? fopen(getenv("FRAMELOG"), "w") : NULL;
 	if (getenv("AUDIOOUT")) {
 		char out[4096];
@@ -570,7 +572,13 @@ static int megaDrive(const char* path, uint64_t count, bool cd, bool m32) {
 			struct Lock const l = {mdLockSize, mdStateSave, mdStateLoad, mdRunFrame, mdLockPicture, pixels, md.cpu.ram, sizeof(md.cpu.ram)};
 			lockFrame(frame + 1, &l);
 		} else {
+			struct timespec from, to;
+			clock_gettime(CLOCK_MONOTONIC, &from);
 			mdRunFrame();
+			clock_gettime(CLOCK_MONOTONIC, &to);
+			if (timeLog) {
+				fprintf(timeLog, "%lld\n", (long long) (to.tv_sec - from.tv_sec) * 1000000 + (to.tv_nsec - from.tv_nsec) / 1000);
+			}
 		}
 		if (pcLog) {
 			fprintf(pcLog, "%llu %llu %016llx\n", (unsigned long long) (frame + 1), (unsigned long long) pcCount, (unsigned long long) pcHash);
@@ -705,7 +713,8 @@ static int sg1000(const char* path, uint64_t count) {
 	}
 	sgTapePlay(true);
 	static const char* const boards[] = { "Linear", "Taiwan-A", "Taiwan-B" };
-	printf("board=%s region=%s\n", boards[sg.cart.board], sg.region == SG_PAL ? "PAL" : "NTSC");
+	static const char* const colecoBoards[] = {"coleco", "megacart", "xin1", "activision", "flash"};
+	printf("board=%s region=%s\n", sg.model == SG_COLECO ? colecoBoards[coleco.board] : boards[sg.cart.board], sg.region == SG_PAL ? "PAL" : "NTSC");
 	FILE* frameLog = getenv("FRAMELOG") ? fopen(getenv("FRAMELOG"), "w") : NULL;
 	if (getenv("AUDIOOUT")) {
 		char out[4096];
@@ -728,6 +737,26 @@ static int sg1000(const char* path, uint64_t count) {
 		if (pressing) {
 			sg.pads[0] = (u8) ((phase >= 120 && phase < 126 ? SG_1 : 0) | (phase >= 150 && phase < 170 ? SG_RIGHT : 0) |
 			                   (phase >= 180 && phase < 186 ? SG_2 : 0) | (phase >= 200 && phase < 220 ? SG_DOWN : 0));
+		}
+		// The ColecoVision's keypad: 1, which starts most games, thirteen seconds after power on, and later the
+		// other digits in turn. (NOWAIT=1: without the console's wait states, as ares has it; BIOS: its ROM.)
+		colecoKeys[0] = (u16) (pressing && frame >= 780 && phase >= 60 && phase < 70 ? 1u << 1 : pressing && frame >= 1200 && phase >= 90 && phase < 96 ? 1u << frame / 240 % 10 : 0);
+		// Its other controllers (PAD: wheel, roller, super, or the one the game was made for): turned right (and
+		// down) for a second and then back; with the wheel the pedal down, and the keypad on the second port.
+		if (sg.model == SG_COLECO) {
+			const char* const pad = getenv("PAD");
+			int const device = !pad ? colecoGameDevice() : !strcmp(pad, "wheel") ? COLECO_WHEEL : !strcmp(pad, "roller") ? COLECO_ROLLER : !strcmp(pad, "super") ? COLECO_SUPER_ACTION : COLECO_HAND;
+			colecoDevice[0] = (u8) device;
+			colecoDevice[1] = (u8) (device == COLECO_WHEEL ? COLECO_HAND : device);
+			colecoSpin[0] = colecoSpin[1] = (i16) (!pressing || frame < 900 || phase < 90 ? 0 : phase < 150 ? 150 : phase < 210 ? -150 : 0);
+			int x, y;  // (SPIN=x,y: turned at this speed all the time from frame 900)
+			if (getenv("SPIN") && sscanf(getenv("SPIN"), "%d,%d", &x, &y) == 2) {
+				colecoSpin[0] = (i16) (frame < 900 ? 0 : x), colecoSpin[1] = (i16) (frame < 900 ? 0 : y);
+			}
+			if (device == COLECO_WHEEL) {
+				colecoKeys[1] = colecoKeys[0], colecoKeys[0] = 0;
+				sg.pads[0] = pressing && frame >= 900 ? SG_1 : 0;
+			}
 		}
 		// The SC-3000's keyboard: a few keys typed in turn, and one with Shift.
 		memset(sg.keys, 0, sizeof(sg.keys));
@@ -771,7 +800,7 @@ static int sg1000(const char* path, uint64_t count) {
 
 int main(int argc, char** argv) {
 	if (argc != 4) {
-		fprintf(stderr, "usage: genrun ms|gg|md|mcd|32x|sg|sc game frames\n");
+		fprintf(stderr, "usage: genrun ms|gg|md|mcd|32x|sg|sc|col game frames\n");
 		return 2;
 	}
 	noHash = getenv("NOHASH");
@@ -782,8 +811,18 @@ int main(int argc, char** argv) {
 	lockLog = getenv("LOCKLOG") ? fopen(getenv("LOCKLOG"), "w") : NULL;
 	mdRenderThreads(!getenv("THREADS") || strcmp(getenv("THREADS"), "0"));
 	m32xJitOn = !getenv("JIT") || strcmp(getenv("JIT"), "0");
-	if (!strcmp(argv[1], "sg") || !strcmp(argv[1], "sc")) {
-		sgSetModel(!strcmp(argv[1], "sc") ? SG_SC3000 : SG_SG1000);
+	if (!strcmp(argv[1], "sg") || !strcmp(argv[1], "sc") || !strcmp(argv[1], "col")) {
+		if (argv[1][1] == 'o') {
+			static uint8_t bios[8192];
+			FILE* f = fopen(getenv("BIOS") ? getenv("BIOS") : "colecovision.rom", "rb");
+			size_t const got = f ? fread(bios, 1, sizeof(bios), f) : 0;
+			if (f) {
+				fclose(f);
+			}
+			sgSetColecoBios(bios, got);
+			colecoWaits = !getenv("NOWAIT");
+		}
+		sgSetModel(!strcmp(argv[1], "sc") ? SG_SC3000 : argv[1][1] == 'o' ? SG_COLECO : SG_SG1000);
 		return sg1000(argv[2], strtoull(argv[3], NULL, 10));
 	}
 	if (!strcmp(argv[1], "md") || !strcmp(argv[1], "mcd") || !strcmp(argv[1], "32x")) {
