@@ -1117,8 +1117,9 @@ static void fillBorder(u32 size, u32 narrowPosition, u32 widePosition) {
 	}
 	i32 index = pixelIndex(h40() ? widePosition : narrowPosition);
 	u32 px = mdC2 ? c2PensNow()[v.io.backgroundColor & 63] : 5 << 9 | cramColor(v.io.backgroundColor);
-	for (u32 n = 0; n < size * (h40() ? 4u : 5u); ++n) {
-		md.canvas[v.dac.pixels + index + (i32) n] = px;
+	u32* const row = &md.canvas[v.dac.pixels + index];
+	for (u32 n = 0, count = size * (h40() ? 4u : 5u); n < count; ++n) {
+		row[n] = px;
 	}
 }
 
@@ -2148,7 +2149,7 @@ void mdDrawLine(const struct MdLine* l, const u16* vram, const u16* vsram, const
 		hdLine(l, vram, vsram, cram);
 	}
 	if (!l->dot && l->m32x) {
-		m32xLineCompose(l->out + l->m32xOffset, l->m32xLine, l->m32xFlip, l->m32xDots);
+		m32xLineDraw(l->out + l->m32xOffset, &l->m32xLine, l->m32xDots);
 	}
 }
 
@@ -2309,7 +2310,7 @@ static void fastLine(bool wide) {
 	struct MdLine* l = mdLineNext(true);  // (drawn on the drawing thread, or here without one)
 	l->compact = lineCompact(wide);
 	// (the 32X's line over it, as its frame buffer is now: on a 256-wide line a little to the right)
-	l->m32x = md.mega32X && m32xLineDecode(l->m32xLine, vcounter(), &l->m32xFlip);
+	l->m32x = md.mega32X && m32xLineTake(&l->m32xLine, vcounter());
 	l->m32xDots = l->compact ? 1 : 4;
 	l->m32xOffset = l->compact || wide ? 0 : 13;
 	l->out = l->compact ? md.canvas + (size_t) (v.dac.pixels / MD_SCREEN_WIDTH) * MD_SCREEN_WIDTH : &md.canvas[v.dac.active];
@@ -2589,13 +2590,34 @@ static void linePlace(void) {
 	v.state.hblank = wide ? h >= 0xb3 || h < 0x05 : h >= 0x93 || h < 0x05;
 }
 
+// Until when the status just read reads the same: the horizontal blanking's next edge in the line (the VDP's next
+// event, which may change the rest, is the caller's to look at). 0: not known, with a transfer or the FIFO still
+// going or flags in it that the read cleared.
+u64 mdVdpStatusUntil(u16 status) {
+	u64 now = md.cpuThread.clock;
+	if (!lineEngine() || (v.pc != 1 && v.pc != 2) || (status & 0x60) || v.command.pending || now < lineDmaBusy || now < lineFifo[3]) {
+		return 0;
+	}
+	bool wide = v.latch.displayWidth;
+	u64 start = lineStart();
+	u32 steps = wide ? 210 : 171, clocks = lineClocks(wide), into = now > start ? (u32) ((now - start) / md.vdpThread.scalar) : 0;
+	u32 slot = into * steps / clocks, edge = slot < 5 ? 5 : slot < (wide ? 0xb3u : 0x93u) ? (wide ? 0xb3 : 0x93) : steps;
+	return start + (u64) (edge * clocks / steps) * md.vdpThread.scalar;
+}
+
 static void linePoll(void) {
 	v.irq.delay = 0;
 	irqPoll();
 }
 
-// A word through the data port, written at once (as the FIFO would write it).
+// A word through the data port, written at once (as the FIFO would write it). It is kept in the FIFO's
+// slots though nothing waits in them: a read of CRAM, VSRAM or a byte of
+// VRAM has the bits they don't give it from the next slot's word (prefetchRun), as does a fill of CRAM or
+// VSRAM.
 static void lineWrite(unsigned target, u32 address, u16 data) {
+	struct MdVdpSlot* slots = v.fifo.slots;
+	slots[0].data = slots[1].data, slots[1].data = slots[2].data, slots[2].data = slots[3].data;
+	slots[3].data = data;
 	if (target == 1 && v.vram.mode == 0) {
 		vramWriteByte(address ^ 1, (u8) data);
 		vramWriteByte(address, (u8) (data >> 8));
@@ -2882,7 +2904,7 @@ void mdVdpWriteDataEnd(u16 data) {
 		lineWrite(v.command.target, v.command.address, data);
 		v.command.address = (v.command.address + v.command.increment) & 0x1ffff;
 		if (v.command.pending && v.dma.mode == 2) {
-			v.dma.data = data;
+			v.dma.data = v.command.target == 1 ? data : v.fifo.slots[0].data;
 			v.dma.read = 1;
 			v.dma.wait = 0;
 			lineDma();
@@ -3109,7 +3131,7 @@ void mdVdpWrite(unsigned upper, unsigned lower, u32 address, u16 data) {
 			lineWrite(v.command.target, v.command.address, data);
 			v.command.address = (v.command.address + v.command.increment) & 0x1ffff;
 			if (v.command.pending && v.dma.mode == 2) {
-				v.dma.data = data;
+				v.dma.data = v.command.target == 1 ? data : v.fifo.slots[0].data;
 				v.dma.read = 1;
 				v.dma.wait = 0;
 				lineDma();

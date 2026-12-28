@@ -238,8 +238,44 @@ int32_t m32xPollUntil(unsigned which, u32 A, i32 from) {
 	return fenUntil(from);
 }
 
+static void pwmCatchUp(i32* dmaHax);
+static u16 pwmQueueWord(u32 address, u16 data);
+
+static bool pwmTakes(void) {
+	// (A cycle of 1 stops it, and so do the two modes that aren't one.)
+	return m32x.pwm.cycle != 1 && (((m32x.pwm.lmode ^ m32x.pwm.lmode >> 1) & 1) || ((m32x.pwm.rmode ^ m32x.pwm.rmode >> 1) & 1));
+}
+
+// The time up to which the full and empty bits of the sound's queues stay, brought up to from: a full queue's
+// until the next sample is taken from it, another's until its last is.
+static i32 pwmUntil(i32 from) {
+	const u64 at = threadAt(from);
+	if (!pwmTakes() || m32x.pwm.thread.clock <= at) {
+		return INT32_MAX;  // (the second: it waits for its interrupt, where the piece ends)
+	}
+	u32 samples = 3;
+	for (unsigned n = 0; n < 2; ++n) {
+		const u32 count = n ? m32x.pwm.rfifo.count : m32x.pwm.lfifo.count, left = count == 3 ? 1 : count ? count : 3;
+		samples = left < samples ? left : samples;
+	}
+	u32 clocks = (m32x.pwm.cycle - 1u) & 0xfff;
+	clocks += !clocks;
+	const u64 until = m32x.pwm.thread.clock + m32x.pwm.thread.scalar * clocks * (samples - 1);
+	const i64 end = (i64) from + (i64) ((until - at + m32x.thread.scalar - 1) / m32x.thread.scalar);
+	return end > INT32_MAX ? INT32_MAX : (i32) end;
+}
+
 // The status word as readInternal has it (sh2config.h SH2_POLL_TIMED_WORD).
 bool m32xPollWord(uint32_t A, int32_t t, uint16_t* word, int32_t* until) {
+	if ((A & 0x1f0) == 0x030) {
+		if ((A & 0xe) < 4 || (A & 0xe) > 8) {
+			return false;
+		}
+		pwmCatchUp(&t);
+		*word = pwmQueueWord(0x4030 | (A & 0xe), 0);
+		*until = pwmUntil(t);
+		return true;
+	}
 	if ((A & 0xe) != 0xa) {
 		return false;
 	}
@@ -265,18 +301,35 @@ static void fill(void) {
 // A line of the picture, over the Mega Drive's: dots of its own to a pixel (4, or 1 on a compact line).
 // A pixel goes over the Mega Drive's backdrop always, and over the rest when its through bit says so
 // (set: it shows, unless priority turns that round). Marked (bit 15) as the 32X's.
-bool m32xLineDecode(u16* line, u32 y, u16* flip) {
+// Taken as it is now in the frame buffer (m32xLineTake), and made into pixels where it's drawn, maybe on the
+// drawing thread: that has a palette of its own, which comes with the first line taken after a change.
+static u16 linePalette[256];
+static bool paletteChanged = true;
+
+bool m32xLineTake(struct M32xLine* l, u32 y) {
 	if (y >= (m32x.vdp.latch.lines ? 240u : 224u) || m32x.vdp.latch.mode == 0) {
 		return false;
 	}
-	*flip = m32x.vdp.latch.priority ? 0x8000 : 0;
+	l->flip = m32x.vdp.latch.priority ? 0x8000 : 0;
+	l->mode = m32x.vdp.latch.mode, l->shift = m32x.vdp.latch.dotshift;
 	const u16* fbram = &m32x.vdp.dram[m32x.vdp.fbram];
-	const u16* cram = m32x.vdp.cram;
-	u16 address = fbram[y];
-	if (m32x.vdp.latch.mode == 1) {
-		u32 shift = m32x.vdp.latch.dotshift;
-		if (!shift && address <= 0x10000 - 160) {
-			const u16* words = &fbram[address];
+	// (Mode 1 has two pixels to a word; a run of mode 3 is a word, and may be of one pixel.)
+	u32 const address = fbram[y], words = l->mode == 1 ? 161 : 320, first = words < 0x10000 - address ? words : 0x10000 - address;
+	memcpy(l->words, &fbram[address], first * sizeof(u16));
+	memcpy(l->words + first, fbram, (words - first) * sizeof(u16));
+	l->recolored = paletteChanged;
+	if (paletteChanged) {
+		memcpy(l->palette, m32x.vdp.cram, sizeof(l->palette));
+		paletteChanged = false;
+	}
+	return true;
+}
+
+static void lineDecode(u16* line, const struct M32xLine* l) {
+	const u16* cram = linePalette;
+	const u16* words = l->words;
+	if (l->mode == 1) {
+		if (!l->shift) {
 			for (u32 x = 0; x < 160; ++x) {
 				u16 word = words[x];
 				line[2 * x] = cram[word >> 8];
@@ -284,17 +337,15 @@ bool m32xLineDecode(u16* line, u32 y, u16* flip) {
 			}
 		} else {
 			for (u32 x = 0; x < 320; ++x) {
-				u16 word = fbram[(address + ((x + shift) >> 1)) & 0xffff];
-				line[x] = cram[(x + shift) & 1 ? (u8) word : (u8) (word >> 8)];
+				u16 word = words[(x + 1) >> 1];
+				line[x] = cram[(x + 1) & 1 ? (u8) word : (u8) (word >> 8)];
 			}
 		}
-	} else if (m32x.vdp.latch.mode == 2) {
-		for (u32 x = 0; x < 320; ++x) {
-			line[x] = fbram[(u16) (address + x)];
-		}
+	} else if (l->mode == 2) {
+		memcpy(line, words, 320 * sizeof(u16));
 	} else {
 		for (u32 x = 0; x < 320;) {
-			u16 word = fbram[address++];
+			u16 word = *words++;
 			u32 length = word >> 8;
 			u16 pixel = cram[word & 0xff];
 			u32 count = length + 1 < 320 - x ? length + 1 : 320 - x;
@@ -303,10 +354,9 @@ bool m32xLineDecode(u16* line, u32 y, u16* flip) {
 			}
 		}
 	}
-	return true;
 }
 
-void m32xLineCompose(u32* pixels, const u16* line, u32 flip, int dots) {
+static void lineCompose(u32* pixels, const u16* line, u32 flip, int dots) {
 #if defined(__ARM_NEON)
 	if (dots == 1 || dots == 4) {
 		uint32x4_t const flips = vdupq_n_u32(flip), top = vdupq_n_u32(0x8000), through = vdupq_n_u32(0x800);
@@ -350,10 +400,19 @@ void m32xLineCompose(u32* pixels, const u16* line, u32 flip, int dots) {
 	}
 }
 
+void m32xLineDraw(u32* pixels, const struct M32xLine* l, int dots) {
+	u16 line[320];
+	if (l->recolored) {
+		memcpy(linePalette, l->palette, sizeof(linePalette));
+	}
+	lineDecode(line, l);
+	lineCompose(pixels, line, l->flip, dots);
+}
+
 void m32xScanline(u32* pixels, u32 y, int dots) {
-	u16 line[320], flip;
-	if (m32xLineDecode(line, y, &flip)) {
-		m32xLineCompose(pixels, line, flip, dots);
+	struct M32xLine l;
+	if (m32xLineTake(&l, y)) {
+		m32xLineDraw(pixels, &l, dots);
 	}
 }
 
@@ -404,8 +463,7 @@ static void pwmRunTo(u64 until) {
 		if (clocks == 0) {
 			clocks++;
 		}
-		// (A cycle of 1 stops it, and so do the two modes that aren't one.)
-		if (m32x.pwm.cycle != 1 && (((m32x.pwm.lmode ^ m32x.pwm.lmode >> 1) & 1) || ((m32x.pwm.rmode ^ m32x.pwm.rmode >> 1) & 1))) {
+		if (pwmTakes()) {
 			m32x.pwm.lsample = pwmRead(&m32x.pwm.lfifo);
 			m32x.pwm.rsample = pwmRead(&m32x.pwm.rfifo);
 			if (m32x.pwm.periods++ == ((m32x.pwm.timer - 1u) & 15)) {
@@ -441,7 +499,7 @@ static void pwmRunTo(u64 until) {
 
 // When the PWM next asks the SH-2s for samples (its timer's interrupt), or ~0 if it won't.
 static inline __attribute__((always_inline)) u64 pwmNextInterrupt(void) {
-	if (m32x.pwm.cycle == 1 || !(((m32x.pwm.lmode ^ m32x.pwm.lmode >> 1) & 1) || ((m32x.pwm.rmode ^ m32x.pwm.rmode >> 1) & 1))) {
+	if (!pwmTakes()) {
 		return ~0ull;
 	}
 	u32 clocks = (m32x.pwm.cycle - 1u) & 0xfff;
@@ -451,6 +509,28 @@ static inline __attribute__((always_inline)) u64 pwmNextInterrupt(void) {
 }
 
 // The SH-2s' registers at $4000-$43ff.
+
+// 0x4034, 0x4036 and 0x4038: a queue's last sample, and whether it is empty or full.
+static __attribute__((noinline)) u16 pwmQueueWord(u32 address, u16 data) {
+	switch (address) {
+	case 0x4034:
+		SET(data, 0, 12, m32x.pwm.lfifoLatch);
+		SET(data, 14, 14, pwmEmpty(&m32x.pwm.lfifo));
+		SET(data, 15, 15, pwmFull(&m32x.pwm.lfifo));
+		break;
+	case 0x4036:
+		SET(data, 0, 12, m32x.pwm.rfifoLatch);
+		SET(data, 14, 14, pwmEmpty(&m32x.pwm.rfifo));
+		SET(data, 15, 15, pwmFull(&m32x.pwm.rfifo));
+		break;
+	case 0x4038:
+		SET(data, 0, 12, m32x.pwm.mfifoLatch);
+		SET(data, 14, 14, pwmEmpty(&m32x.pwm.lfifo) && pwmEmpty(&m32x.pwm.rfifo));
+		SET(data, 15, 15, pwmFull(&m32x.pwm.lfifo) || pwmFull(&m32x.pwm.rfifo));
+		break;
+	}
+	return data;
+}
 
 static u16 readInternalRegister(unsigned which, u32 address, u16 data) {
 	const struct M32xCpu* c = &m32x.cpu[which];
@@ -524,19 +604,9 @@ static u16 readInternalRegister(unsigned which, u32 address, u16 data) {
 		SET(data, 0, 11, m32x.pwm.cycle);
 		break;
 	case 0x4034:
-		SET(data, 0, 12, m32x.pwm.lfifoLatch);
-		SET(data, 14, 14, pwmEmpty(&m32x.pwm.lfifo));
-		SET(data, 15, 15, pwmFull(&m32x.pwm.lfifo));
-		break;
 	case 0x4036:
-		SET(data, 0, 12, m32x.pwm.rfifoLatch);
-		SET(data, 14, 14, pwmEmpty(&m32x.pwm.rfifo));
-		SET(data, 15, 15, pwmFull(&m32x.pwm.rfifo));
-		break;
 	case 0x4038:
-		SET(data, 0, 12, m32x.pwm.mfifoLatch);
-		SET(data, 14, 14, pwmEmpty(&m32x.pwm.lfifo) && pwmEmpty(&m32x.pwm.rfifo));
-		SET(data, 15, 15, pwmFull(&m32x.pwm.lfifo) || pwmFull(&m32x.pwm.rfifo));
+		data = pwmQueueWord(address, data);
 		break;
 	case 0x4100:
 		SET(data, 0, 1, m32x.vdp.mode);
@@ -570,6 +640,19 @@ static u16 readInternalRegister(unsigned which, u32 address, u16 data) {
 
 static void writeInternalRegister(unsigned which, unsigned upper, unsigned lower, u32 address, u16 data) {
 	struct M32xCpu* c = &m32x.cpu[which];
+	// (First: what a game reaches most.)
+	if (address >= 0x4020 && address <= 0x402f) {
+		u16* word = &m32x.communication[address >> 1 & 7];
+		const u16 before = *word;
+		if (upper) {
+			*word = (u16) ((*word & 0x00ff) | (data & 0xff00));
+		}
+		if (lower) {
+			*word = (u16) ((*word & 0xff00) | (data & 0x00ff));
+		}
+		portWritten(which, address >> 1 & 7, before);
+		return;
+	}
 	if (address == 0x4000) {
 		if (lower) {
 			c->pwm.enable = BIT(data, 0);
@@ -605,17 +688,6 @@ static void writeInternalRegister(unsigned which, unsigned upper, unsigned lower
 	}
 	if (address == 0x4000 || (address >= 0x4014 && address <= 0x401c)) {
 		irqUpdate(which);
-	}
-	if (address >= 0x4020 && address <= 0x402f) {
-		u16* word = &m32x.communication[address >> 1 & 7];
-		const u16 before = *word;
-		if (upper) {
-			*word = (u16) ((*word & 0x00ff) | (data & 0xff00));
-		}
-		if (lower) {
-			*word = (u16) ((*word & 0xff00) | (data & 0x00ff));
-		}
-		portWritten(which, address >> 1 & 7, before);
 	}
 	if (address == 0x4030) {
 		if (lower) {
@@ -707,6 +779,7 @@ static void writeInternalRegister(unsigned which, unsigned upper, unsigned lower
 
 static void writePalette(unsigned upper, unsigned lower, u32 address, u16 data) {
 	u16* word = &m32x.vdp.cram[address >> 1 & 0xff];
+	paletteChanged = true;
 	if (upper) {
 		*word = (u16) ((*word & 0x00ff) | (data & 0xff00));
 	}
@@ -1174,6 +1247,7 @@ void m32xPower(bool reset) {
 
 	memset(m32x.vdp.dram, 0, sizeof(m32x.vdp.dram));
 	memset(m32x.vdp.cram, 0, sizeof(m32x.vdp.cram));
+	paletteChanged = true;
 	m32x.vdp.mode = m32x.vdp.lines = m32x.vdp.priority = m32x.vdp.dotshift = 0;
 	memset(&m32x.vdp.latch, 0, sizeof(m32x.vdp.latch));
 	m32x.vdp.autofillLength = 0;
@@ -1310,6 +1384,7 @@ void m32xStateLoad(const u8* at) {
 		modeSet();  // (now, so that a state of the same mode goes on with its caches)
 	}
 	m32xStateBytes(&sm, true, &m32x, sizeof(m32x));
+	paletteChanged = true;
 	m32x.pwmSample = pwmSample;
 	memcpy(unseen.value, at + offsetof(struct M32x, pwmSample), sizeof(unseen.value));
 	memcpy(before, m32xSdram, sizeof(m32xSdram));
@@ -1416,6 +1491,10 @@ void m32xWriteExternal(unsigned upper, unsigned lower, u32 address, u16 data) {
 }
 
 u16 m32xReadExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
+	// (First: what a game reaches most.)
+	if (address >= 0xa15120 && address <= 0xa1512f) {
+		return m32x.communication[address >> 1 & 7];
+	}
 	if (address >= 0xa130ec && address <= 0xa130ef) {
 		if (address == 0xa130ec && upper) {
 			SET(data, 8, 15, 'M');
@@ -1462,9 +1541,6 @@ u16 m32xReadExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 	}
 	if (address == 0xa1511a) {
 		data = m32x.io.cartridgeMode;
-	}
-	if (address >= 0xa15120 && address <= 0xa1512f) {
-		data = m32x.communication[address >> 1 & 7];
 	}
 	if (address == 0xa15130) {
 		SET(data, 0, 1, m32x.pwm.lmode);
@@ -1531,6 +1607,18 @@ u16 m32xReadExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
 }
 
 void m32xWriteExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) {
+	// (First: what a game reaches most.)
+	if (address >= 0xa15120 && address <= 0xa1512f) {
+		u16* word = &m32x.communication[address >> 1 & 7];
+		if (lower) {
+			*word = (u16) ((*word & 0xff00) | (data & 0x00ff));
+		}
+		if (upper) {
+			*word = (u16) ((*word & 0x00ff) | (data & 0xff00));
+		}
+		portWritten(false, address >> 1 & 7, 0);
+		return;
+	}
 	if (address == 0xa15100) {
 		if (lower) {
 			m32x.io.adapterEnable = BIT(data, 0);
@@ -1608,16 +1696,6 @@ void m32xWriteExternalIO(unsigned upper, unsigned lower, u32 address, u16 data) 
 	}
 	if (address == 0xa1511a && lower) {
 		m32x.io.cartridgeMode = BIT(data, 0);
-	}
-	if (address >= 0xa15120 && address <= 0xa1512f) {
-		u16* word = &m32x.communication[address >> 1 & 7];
-		if (lower) {
-			*word = (u16) ((*word & 0xff00) | (data & 0x00ff));
-		}
-		if (upper) {
-			*word = (u16) ((*word & 0x00ff) | (data & 0xff00));
-		}
-		portWritten(false, address >> 1 & 7, 0);
 	}
 	// The 68000 can't set the sound's interrupt rate.
 	if (address == 0xa15130 && lower) {
