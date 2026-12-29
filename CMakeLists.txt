@@ -46,8 +46,14 @@ target_link_libraries(genrun arq_gen)
 # Save states checked as they load: crafted ones refused or put right (run under the sanitizers).
 add_executable(statefuzz tests/statefuzz.c)
 target_link_libraries(statefuzz arq_gen)
+# The main 68000's reads of the CD decoder's data.
+add_executable(cdchosttest tests/cdchosttest.c)
+target_link_libraries(cdchosttest arq_gen)
 add_executable(colecotest tests/colecotest.c)
 target_link_libraries(colecotest arq_gen)
+
+add_executable(cddtest tests/cddtest.c)
+target_link_libraries(cddtest arq_gen)
 
 # Each chip alone on random input, to compare with ares's own (tools/ref). The 68000 and its test are
 # Arqulators', and the YM2413 and its tests are in Arqulators alone.
@@ -66,6 +72,10 @@ set_target_properties(arq_gen_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	target_link_options(arq_gen_libretro PRIVATE -Wl,--version-script=${ARQULATORS_LINK_SCRIPT} -Wl,--no-undefined)
 endif()
+
+# The Mega CD drive's status interrupt.
+add_executable(cddclocktest tests/cddclocktest.c)
+target_link_libraries(cddclocktest arq_gen)
 
 # arq_gen, the standalone app: Arqulators' (arqulators/app) with the core linked in, named by app.cmake
 option(ARQ_GEN_APP "Build arq_gen, the standalone SDL2 app" OFF)
