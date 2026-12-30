@@ -178,6 +178,12 @@ void msCableSet(const struct ArqCable* to) {
 	cableWake = cable ? 0 : ~0ull;
 }
 
+// Exact timing's intervals, half a frame: both consoles run one, swap what they sent in it, and go back
+// to run it again until each has run it with just what the other sent (Arqulators' linkmode.h).
+u64 msCableInterval(void) {
+	return (u64) ((double) THREAD_SECOND * (228.0 * (ms.region == MS_PAL ? 313 : 262) / 2) / ms.colorburst) >> CABLE_SHIFT;
+}
+
 // The frame's whole ticks taken off link.time, so it never runs out
 void msCableFrameEnd(void) {
 	if (!cable) {
@@ -922,12 +928,81 @@ static inline void instruction(void) {
 	z80Instruction();
 }
 
+static void runUntil(u64 until, bool toFrame);
+void (*msSoundAgain)(bool back);
+
+// What going back to an interval's start takes: the console but its pictures (the rows drawn since are
+// drawn again), its save RAM, and what's on the cable
+static struct {
+	u8 before[offsetof(struct Ms, screens)], after[sizeof(struct Ms) - offsetof(struct Ms, screens) - sizeof(((struct Ms*) 0)->screens)];
+	u8* ram;
+	u32 ramSize;
+	struct ArqCableEvent coming[CABLE_LINES];
+	u32 comingCount;
+	u8 lines, driven;
+} agreed;
+
+static void intervalStart(void) {
+	memcpy(agreed.before, &ms, sizeof(agreed.before));
+	memcpy(agreed.after, (const u8*) &ms + sizeof(ms) - sizeof(agreed.after), sizeof(agreed.after));
+	if (ms.cart.ram && ms.cart.ramSize) {
+		if (agreed.ramSize < ms.cart.ramSize) {
+			free(agreed.ram);
+			agreed.ram = malloc(ms.cart.ramSize);
+			agreed.ramSize = agreed.ram ? ms.cart.ramSize : 0;
+		}
+		if (agreed.ram) {
+			memcpy(agreed.ram, ms.cart.ram, ms.cart.ramSize);
+		}
+	}
+	memcpy(agreed.coming, cableComing, sizeof(agreed.coming));
+	agreed.comingCount = cableComingCount, agreed.lines = cableLines, agreed.driven = cableDriven;
+	if (msSoundAgain) {
+		msSoundAgain(false);
+	}
+}
+
+static void intervalAgain(void) {
+	memcpy(&ms, agreed.before, sizeof(agreed.before));
+	memcpy((u8*) &ms + sizeof(ms) - sizeof(agreed.after), agreed.after, sizeof(agreed.after));
+	if (ms.cart.ram && agreed.ram) {
+		memcpy(ms.cart.ram, agreed.ram, ms.cart.ramSize);
+	}
+	memcpy(cableComing, agreed.coming, sizeof(agreed.coming));
+	cableComingCount = agreed.comingCount, cableLines = agreed.lines, cableDriven = agreed.driven;
+	cableWake = 0;  // (what the other sent is known now: look at once)
+	mapUpdate();
+	if (msSoundAgain) {
+		msSoundAgain(true);
+	}
+}
+
+// A frame in Exact timing's intervals
+static NOINLINE void runAgreed(void) {
+	u64 const half = ms.link.time + (msCableInterval() << CABLE_SHIFT);
+	for (int part = 0; part < 2; ++part) {
+		intervalStart();
+		for (;;) {
+			runUntil(part ? ~0ull : half, true);
+			psgSync();
+			if (!cable->again(cable->context, cableTick(ms.link.time))) {
+				break;
+			}
+			intervalAgain();
+		}
+	}
+}
+
 void msRunFrame(void) {
 	if (msSystemE) {
 		systemERunFrame();
 		return;
 	}
 	ms.frame = false;
+	if (cable && cable->again) {
+		runAgreed();
+		return;
+	}
 	do {
 		instruction();
 	} while (!ms.frame);
@@ -1240,6 +1315,10 @@ static bool stateLoad(const u8* state, size_t size) {
 	u32 biosMask = ms.bios.mask;
 	struct Thread* threads[6];
 	memcpy(threads, ms.threads, sizeof(threads));
+	u64 rates[6];
+	threadRates(threads, 6, rates);
+	double const colorburst = ms.colorburst;
+	u8 const region = ms.region;
 	void (*psgSample)(double, double) = ms.psgSample;
 	void (*psgRepeat)(double, double, u32) = ms.psgRepeat;
 	void (*opllSample)(double) = ms.opllSample;
@@ -1254,12 +1333,33 @@ static bool stateLoad(const u8* state, size_t size) {
 	ms.cart.romSize = cart.romSize, ms.cart.romMask = cart.romMask, ms.cart.ramSize = cart.ramSize, ms.cart.ramMask = cart.ramMask;
 	ms.bios.mask = biosMask;
 	memcpy(ms.threads, threads, sizeof(threads));
+	threadsLoaded(threads, 6, rates);
+	if (ms.vdpHorizon > THREAD_FAR) {
+		ms.vdpHorizon = 0;
+	}
+	if (!frequencyFits(ms.colorburst, colorburst)) {
+		ms.colorburst = colorburst, ms.region = region;
+	}
+	threadFrequency(&ms.vdpThread, ms.colorburst * 15.0 / 5.0);  // (the chips' rates come from the console's clock)
+	if (!msSystemE) {  // (System E's sound is its own: systemELoaded)
+		threadFrequency(&ms.psgThread, ms.colorburst / 16.0);
+	}
+	// (the FM unit keeps time only where this console has one)
+	bool opll = false;
+	for (unsigned n = 0; n < 6; ++n) {
+		opll |= threads[n] == &ms.opllThread;
+	}
+	u8 had;
+	memcpy(&had, &ms.hasOpll, 1);
+	ms.hasOpll = had && opll;
 	deviceThreads();  // for the devices in the state
 	ms.psgSample = psgSample, ms.psgRepeat = psgRepeat, ms.opllSample = opllSample;
 	ms.vdp.dac.output = h.output == ~0u ? NULL : ms.canvas + h.output;
+	msVdpLoaded();
 	z80Loaded();
 	sn76489Loaded(&ms.psg.chip);
 	if (ms.hasOpll) {  // (else it's all zeros)
+		threadFrequency(&ms.opllThread, ms.colorburst / 72.0);
 		msOpllLoaded(&ms.opll.chip);
 	}
 	if (h.ram) {  // (no RAM: ms.cart.ram is NULL)
@@ -1430,11 +1530,15 @@ static bool stateLoadNow(const u8* state, size_t size) {
 		if (!fits) {
 			return false;
 		}
+		struct Thread* const own[4] = {&se.cpuThread, &se.psgThread, &msConsoles[0].vdpThread, &msConsoles[1].vdpThread};
+		u64 rates[4];
+		threadRates(own, 4, rates);
 		stateLoad(state, h.size);
 		msNow = &msConsoles[1];
 		stateLoad(state + h.size, h2.size);
 		msNow = &msConsoles[0];
 		memcpy(&se, state + h.size + h2.size, sizeof(se));
+		threadsLoaded(own, 4, rates);
 		systemELoaded();
 		return true;
 	}

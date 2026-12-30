@@ -235,6 +235,9 @@ struct ArqCable;
 extern bool msLinkPort;
 void msCableSet(const struct ArqCable* cable);
 u64 msCableLookahead(void);
+u64 msCableInterval(void);
+// The sound made since an interval's start is made again: false marks the start, true goes back to it.
+extern void (*msSoundAgain)(bool back);
 void msCableFrameEnd(void);
 // Player 1's frame, with player 2's console running alongside it: player 2's picture is its last
 // finished, as it is half a frame on.
@@ -325,6 +328,7 @@ const u8* msCartPage(u16 address);
 extern const u8 msPagePass[1];
 void msCartPower(void);
 // vdp.c
+void msVdpLoaded(void);
 void msVdpPower(void);
 void msVdpRun(void);
 u8 msVdpVcounterQuery(void);

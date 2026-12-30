@@ -20,6 +20,8 @@ void m32xBusCs3(uint32_t A, uint32_t* DB, unsigned size, bool write, int32_t* dm
 #define SH2_BUS_CS12(c, A, DB, size, write, burstHax, dmaHax) ((void) (burstHax), m32xBusCs12((c)->which, (A), (DB), (size), (write), (dmaHax)))
 #define SH2_BUS_CS3(c, A, DB, size, write, burstHax, dmaHax) ((void) (burstHax), m32xBusCs3((A), (DB), (size), (write), (dmaHax)))
 
+// x86-64 runs AArch64's compiled code, so that Fast plays alike on both (netplay between them).
+#define SH2_X64_AS_A64
 #define SH2_TS_DISABLED 0x7FFFFFFF
 void m32xDmaEvent(unsigned which, int32_t ts);
 #define SH2_DMA_EVENT(c, ts) m32xDmaEvent((c)->which, (ts))
@@ -53,6 +55,9 @@ extern int m32xSh2Mode;
 extern uint16_t m32xSdram[0x20000];
 #define SH2_JIT_RAM m32xSdram
 #define SH2_JIT_RAM_BITS 18
+// Balanced and Fast where the recompiler can't run: the quick loop. (SDRAM doesn't repeat in its area.)
+#define SH2_QUICK
+#define SH2_QUICK_RAM(A) (((A) & 0xDFFC0000) == 0x06000000)
 // Plain memory (A: the low 27 bits): SDRAM, and the cartridge's ROM up to its end or its save RAM.
 extern uint32_t m32xRomPlain;
 #define SH2_PLAIN(A) (((A) & 0x07FC0000) == 0x06000000 || ((A) >= 0x02000000 && (A) < 0x02000000 + m32xRomPlain))
