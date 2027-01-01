@@ -10,6 +10,10 @@ add_compile_options(-Wall -Wextra)
 # No fused multiply-adds: ARM compilers fuse a * b + c by default and x86-64 ones don't, which
 # rounds the sound's filters differently, so the same game would sound a bit different on each.
 add_compile_options(-ffp-contract=off)
+if(APPLE)
+	# As on other systems: Apple's compiler makes a global without an initialiser "common"
+	add_compile_options(-fno-common)
+endif()
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 # Everything is linked into the core, which exports only libretro's entry points: with the rest hidden,
 # the compiler reaches globals and calls functions directly instead of through the GOT and the PLT
@@ -74,6 +78,9 @@ target_link_libraries(arq_gen_libretro arq_gen arqulators-libretro ZLIB::ZLIB m)
 set_target_properties(arq_gen_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	target_link_options(arq_gen_libretro PRIVATE -Wl,--version-script=${ARQULATORS_LINK_SCRIPT} -Wl,--no-undefined)
+elseif(APPLE)
+	# Apple's linker has no version script; it exports by name and refuses undefined names by itself
+	target_link_options(arq_gen_libretro PRIVATE -Wl,-exported_symbol,_retro_*)
 endif()
 
 # The Mega CD drive's status interrupt.
@@ -84,6 +91,10 @@ target_link_libraries(cddclocktest arq_gen)
 option(ARQ_GEN_APP "Build arq_gen, the standalone SDL2 app" OFF)
 if(ARQ_GEN_APP)
 	arqulators_app(arq_gen-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
-		SOURCES libretro/libretro.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro ${CMAKE_CURRENT_SOURCE_DIR}/src
+		SOURCES libretro/libretro.c app/hooks.c arqulators/app/hooks/cdreader.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro ${CMAKE_CURRENT_SOURCE_DIR}/src
 		LIBS arq_gen arqulators-libretro ZLIB::ZLIB m)
+	# A game's hash for its achievements, from every kind of file.
+	add_executable(dischashtest EXCLUDE_FROM_ALL tests/dischashtest.c libretro/libretro.c app/hooks.c arqulators/app/hooks/cdreader.c)
+	target_include_directories(dischashtest PRIVATE $<TARGET_PROPERTY:arq_gen-app,INCLUDE_DIRECTORIES>)
+	target_link_libraries(dischashtest arq_gen arqulators-libretro arqulators-rcheevos ZLIB::ZLIB m)
 endif()
